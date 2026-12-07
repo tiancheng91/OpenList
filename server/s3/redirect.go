@@ -52,6 +52,9 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
+	if bucket.Layout != nil {
+		return "", false
+	}
 	reqPath := path.Join(bucket.Path, objectName)
 	meta, _ := op.GetNearestMeta(reqPath)
 	ctx := context.WithValue(r.Context(), conf.MetaKey, meta)
@@ -59,6 +62,7 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil || common.ShouldProxy(storage, path.Base(reqPath)) {
 		return "", false
 	}
+	ctx = op.S3ObjectContext(ctx, path.Dir(reqPath), path.Base(reqPath))
 	link, file, err := fs.Link(ctx, reqPath, model.LinkArgs{
 		IP:       utils.ClientIP(r),
 		Header:   r.Header,
@@ -93,9 +97,15 @@ func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
+	if bucket.Layout != nil {
+		return "", false
+	}
 	reqPath := path.Join(bucket.Path, objectName)
 	storage, dstDirActualPath, err := op.GetStorageAndActualPath(path.Dir(reqPath))
 	if err != nil || storage.Config().NoUpload {
+		return "", false
+	}
+	if op.CacheRequiresObservedWrite(storage, path.Join(dstDirActualPath, path.Base(reqPath))) {
 		return "", false
 	}
 	info, err := op.GetDirectUploadInfo(r.Context(), "HttpDirect", storage, dstDirActualPath, path.Base(reqPath), r.ContentLength, true)

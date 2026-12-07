@@ -18,8 +18,9 @@ import (
 )
 
 type Bucket struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Layout *UUIDLayout `json:"uuid_layout,omitempty"`
+	Name   string      `json:"name"`
+	Path   string      `json:"path"`
 }
 
 func mapBackendError(err error) error {
@@ -27,6 +28,13 @@ func mapBackendError(err error) error {
 		return gofakes3.ErrSlowDown
 	}
 	return err
+}
+
+func mapObjectLookupError(key string, err error) error {
+	if errs.IsNotFoundError(err) {
+		return gofakes3.KeyNotFound(key)
+	}
+	return mapBackendError(err)
 }
 
 const emptyObjectName = "ThisIsAnEmptyFolderInTheS3Bucket"
@@ -59,7 +67,7 @@ func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
 	if errs.IsNotFoundError(err) {
 		return nil, gofakes3.ErrNoSuchKey
 	} else if err != nil {
-		return nil, gofakes3.ErrNoSuchKey
+		return nil, mapBackendError(err)
 	}
 
 	if !fi.IsDir() {
@@ -71,7 +79,7 @@ func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
 		return nil, ctxErr
 	}
 	if err != nil {
-		return nil, err
+		return nil, mapBackendError(err)
 	}
 
 	return dirEntries, nil

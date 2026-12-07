@@ -22,6 +22,21 @@ func UpdateStorage(storage *model.Storage) error {
 	return errors.WithStack(db.Save(storage).Error)
 }
 
+// SaveDriverStorage performs credential refresh against the same administrative
+// revision. A delayed driver response cannot replace a newer account or mount.
+func SaveDriverStorage(storage *model.Storage) error {
+	if storage.ID == 0 {
+		return UpdateStorage(storage)
+	}
+	query := db.Model(&model.Storage{}).Where("id = ?", storage.ID)
+	if storage.PersistentCacheRevision == "" {
+		query = query.Where("(persistent_cache_revision IS NULL OR persistent_cache_revision = '')")
+	} else {
+		query = query.Where("persistent_cache_revision = ?", storage.PersistentCacheRevision)
+	}
+	return errors.WithStack(query.Select("*").Updates(storage).Error)
+}
+
 // DeleteStorageById just delete storage from database by id
 func DeleteStorageById(id uint) error {
 	return errors.WithStack(db.Delete(&model.Storage{}, id).Error)

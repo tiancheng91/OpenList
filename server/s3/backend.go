@@ -94,6 +94,14 @@ func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *g
 
 	path, remaining := prefixParser(prefix)
 
+	if bucket.Layout != nil {
+		if !validLayoutKey(prefix.Prefix) {
+			return gofakes3.NewObjectList(), nil
+		}
+		projected := *b
+		projected.listDir = logicalList(b.listDir)
+		b = &projected
+	}
 	response, err := b.listPage(ctx, bucketPath, path, remaining, prefix.HasDelimiter, page)
 	if err == gofakes3.ErrNoSuchKey {
 		// AWS just returns an empty list
@@ -113,13 +121,22 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	if err != nil {
 		return nil, err
 	}
-	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	node, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{})
+	unlock, err := bucket.lockKey(ctx, objectName)
 	if err != nil {
-		return nil, gofakes3.KeyNotFound(objectName)
+		return nil, err
+	}
+	defer unlock()
+	ctx = op.WithS3ReadLookup(ctx)
+	fp, err := bucket.objectPath(ctx, objectName, false)
+	if err != nil {
+		return nil, mapObjectLookupError(objectName, err)
+	}
+	fmeta, _ := op.GetNearestMeta(fp)
+	ctx = op.S3ObjectContext(context.WithValue(ctx, conf.MetaKey, fmeta), path.Dir(fp), path.Base(fp))
+	node, err := fs.Get(ctx, fp, &fs.GetArgs{})
+	if err != nil {
+		return nil, mapObjectLookupError(objectName, err)
 	}
 
 	if node.IsDir() {
@@ -134,7 +151,7 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 		"Content-Type":  utils.GetMimeType(fp),
 	}
 
-	if val, ok := b.meta.Load(fp); ok {
+	if val, ok := b.meta.Load(path.Join(bucket.Path, objectName)); ok {
 		metaMap := val.(map[string]string)
 		for k, v := range metaMap {
 			meta[k] = v
@@ -158,22 +175,31 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	if err != nil {
 		return nil, err
 	}
-	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	node, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{})
+	unlock, err := bucket.lockKey(ctx, objectName)
 	if err != nil {
-		return nil, gofakes3.KeyNotFound(objectName)
+		return nil, err
+	}
+	defer unlock()
+	ctx = op.WithS3ReadLookup(ctx)
+	fp, err := bucket.objectPath(ctx, objectName, false)
+	if err != nil {
+		return nil, mapObjectLookupError(objectName, err)
+	}
+	fmeta, _ := op.GetNearestMeta(fp)
+	ctx = op.S3ObjectContext(context.WithValue(ctx, conf.MetaKey, fmeta), path.Dir(fp), path.Base(fp))
+	node, err := fs.Get(ctx, fp, &fs.GetArgs{})
+	if err != nil {
+		return nil, mapObjectLookupError(objectName, err)
 	}
 
 	if node.IsDir() {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
-	link, file, err := fs.Link(ctx, fp, model.LinkArgs{})
+	link, file, err := fs.ProxyLink(ctx, fp, model.LinkArgs{NativeRange: true})
 	if err != nil {
-		return nil, err
+		return nil, mapObjectLookupError(objectName, err)
 	}
 	defer func() {
 		if s3Obj == nil {
@@ -211,7 +237,7 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		"Content-Type":        utils.GetMimeType(fp),
 	}
 
-	if val, ok := b.meta.Load(fp); ok {
+	if val, ok := b.meta.Load(path.Join(bucket.Path, objectName)); ok {
 		metaMap := val.(map[string]string)
 		for k, v := range metaMap {
 			meta[k] = v
@@ -257,13 +283,20 @@ func (b *s3Backend) putStream(
 	if err != nil {
 		return err
 	}
-	bucketPath := bucket.Path
 
 	isDir := strings.HasSuffix(objectName, "/")
 	log.Debugf("isDir: %v", isDir)
 
-	fp := path.Join(bucketPath, objectName)
-	log.Debugf("fp: %s, bucketPath: %s, objectName: %s", fp, bucketPath, objectName)
+	unlock, err := bucket.lockKey(ctx, objectName)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	fp, err := bucket.objectPath(ctx, objectName, !isDir)
+	if err != nil {
+		return err
+	}
+	log.Debugf("fp: %s, bucketPath: %s, objectName: %s", fp, bucket.Path, objectName)
 
 	var reqPath string
 	if isDir {
@@ -275,16 +308,21 @@ func (b *s3Backend) putStream(
 	fmeta, _ := op.GetNearestMeta(fp)
 	ctx = context.WithValue(ctx, conf.MetaKey, fmeta)
 
+	name := ""
+	if !isDir {
+		name = path.Base(fp)
+	}
+	ctx = op.S3ObjectContext(ctx, reqPath, name)
 	_, err = fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
-		if errs.IsObjectNotFound(err) && strings.Contains(objectName, "/") {
+		if errs.IsObjectNotFound(err) && (strings.Contains(objectName, "/") || fp != path.Join(bucket.Path, objectName)) {
 			log.Debugf("reqPath: %s not found and objectName contains /, need to makeDir", reqPath)
 			err = fs.MakeDir(ctx, reqPath)
 			if err != nil {
 				return errors.WithMessagef(err, "failed to makeDir, reqPath: %s", reqPath)
 			}
 		} else {
-			return gofakes3.KeyNotFound(objectName)
+			return mapObjectLookupError(objectName, err)
 		}
 	}
 
@@ -331,7 +369,7 @@ func (b *s3Backend) putStream(
 		return err
 	}
 
-	b.meta.Store(fp, meta)
+	b.meta.Store(path.Join(bucket.Path, objectName), meta)
 
 	return nil
 }
@@ -367,17 +405,24 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	if err != nil {
 		return err
 	}
-	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	// S3 does not report an error when attemping to delete a key that does not exist, so
-	// we need to skip IsNotExist errors.
-	if _, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{}); err != nil && !errs.IsObjectNotFound(err) {
+	unlock, err := bucket.lockKey(ctx, objectName)
+	if err != nil {
 		return err
 	}
-
-	fs.Remove(ctx, fp)
+	defer unlock()
+	fp, err := bucket.objectPath(ctx, objectName, false)
+	if err != nil {
+		return err
+	}
+	fmeta, _ := op.GetNearestMeta(fp)
+	ctx = context.WithValue(ctx, conf.MetaKey, fmeta)
+	ctx = op.S3ObjectContext(ctx, path.Dir(fp), path.Base(fp))
+	// op.Remove treats a confirmed missing key as an idempotent success.
+	if err := fs.Remove(ctx, fp); err != nil {
+		return mapBackendError(err)
+	}
+	b.meta.Delete(path.Join(bucket.Path, objectName))
 	return nil
 }
 
@@ -416,11 +461,16 @@ func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket
 	if err != nil {
 		return result, err
 	}
-	srcBucketPath := srcB.Path
-
-	srcFp := path.Join(srcBucketPath, srcKey)
+	srcFp, err := srcB.objectPath(ctx, srcKey, false)
+	if err != nil {
+		return result, err
+	}
 	fmeta, _ := op.GetNearestMeta(srcFp)
-	srcNode, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), srcFp, &fs.GetArgs{})
+	srcCtx := op.S3ObjectContext(context.WithValue(ctx, conf.MetaKey, fmeta), path.Dir(srcFp), path.Base(srcFp))
+	srcNode, err := fs.Get(srcCtx, srcFp, &fs.GetArgs{})
+	if err != nil {
+		return result, mapObjectLookupError(srcKey, err)
+	}
 
 	c, err := b.GetObject(ctx, srcBucket, srcKey, nil)
 	if err != nil {

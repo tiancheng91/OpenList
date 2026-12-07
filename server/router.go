@@ -11,6 +11,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/OpenListTeam/OpenList/v4/server/handles"
 	"github.com/OpenListTeam/OpenList/v4/server/middlewares"
+	"github.com/OpenListTeam/OpenList/v4/server/s3"
 	"github.com/OpenListTeam/OpenList/v4/server/static"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -169,6 +170,7 @@ func Init(e *gin.Engine) {
 }
 
 func admin(g *gin.RouterGroup) {
+	g.POST("/s3/uuid_migrate", s3.MigrateUUIDBatch)
 	meta := g.Group("/meta")
 	meta.GET("/list", handles.ListMetas)
 	meta.GET("/get", handles.GetMeta)
@@ -186,6 +188,18 @@ func admin(g *gin.RouterGroup) {
 	user.POST("/del_cache", handles.DelUserCache)
 	user.GET("/sshkey/list", handles.ListPublicKeys)
 	user.POST("/sshkey/delete", handles.DeletePublicKey)
+
+	cache := g.Group("/persistent_cache")
+	cache.GET("/mounts", handles.CacheMounts)
+	cache.POST("/policies", handles.SaveCachePolicies)
+	cache.GET("/status", handles.PersistentMetadataCache("status"))
+	cache.POST("/backup", handles.PersistentMetadataCache("backup"))
+	cache.POST("/rebuild", handles.PersistentMetadataCache("rebuild"))
+	cache.POST("/cancel", handles.PersistentMetadataCache("cancel"))
+	cache.POST("/clear", handles.PersistentMetadataCache("clear"))
+	cache.GET("/content/status", handles.PersistentContentCache(false))
+	cache.POST("/content/clear", handles.PersistentContentCache(true))
+	cache.POST("/content/configure", handles.ConfigurePersistentContent)
 
 	storage := g.Group("/storage")
 	storage.GET("/list", handles.ListStorages)

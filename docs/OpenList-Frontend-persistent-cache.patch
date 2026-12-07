@@ -1,0 +1,1496 @@
+diff --git a/build.sh b/build.sh
+index a42d50f..6ec3d54 100755
+--- a/build.sh
++++ b/build.sh
+@@ -150,6 +150,11 @@ build_project() {
+         fetch_i18n_from_release "edge" || true
+     fi
+ 
++    if [[ ! -s src/lang/zh-CN/global.json ]]; then
++        log_error "Missing Chinese locale. Restore the matching upstream i18n.tar.gz before packaging."
++        return 1
++    fi
++
+     # Always generate entry.ts and fill missing translation files for all languages
+     log_info "Running i18n build script to generate entry.ts..."
+     node ./scripts/i18n.mjs
+diff --git a/scripts/cache.zh-CN.json b/scripts/cache.zh-CN.json
+new file mode 100644
+index 0000000..a316cb3
+--- /dev/null
++++ b/scripts/cache.zh-CN.json
+@@ -0,0 +1,53 @@
++{
++  "title": "持久化缓存",
++  "no_mounts": "没有支持持久化缓存的挂载。",
++  "help": "路径相对于当前挂载。优先使用匹配路径最深的规则。请先保存规则，再开始重建。",
++  "directory": "目录路径",
++  "interval": "重建间隔（秒，0 表示手动，最短 60 秒）",
++  "max_object_bytes": "单个文件大小上限（字节，0 表示 512 KiB）",
++  "recursive": "包含子目录",
++  "web_fast_list": "加速网页目录列表",
++  "web_fast_list_help": "刷新远端前五页，匹配成功后复用缓存的后续页，最多保留 10 分钟。点击刷新可完整扫描。",
++  "metadata": "缓存元数据",
++  "content": "缓存文件内容",
++  "upload": "上传验证成功后缓存文件内容",
++  "remove_rule": "移除规则",
++  "add_rule": "添加目录规则",
++  "index_entries": "索引条目数",
++  "hit_rate": "命中率",
++  "last_success": "最近成功重建时间",
++  "complete": "完整",
++  "incomplete": "不完整",
++  "dirty": "上次重建后有变更",
++  "pages": "页数",
++  "directories": "目录数",
++  "rebuild": "初始化或重建",
++  "cancel": "取消重建",
++  "clear_metadata": "清空元数据索引",
++  "clear_metadata_confirm": "清空此规则的元数据索引？远端文件将保留。",
++  "status_unavailable": "无法获取缓存状态。请保存已启用的规则后重试。",
++  "pool": "全局文件内容缓存",
++  "bytes_used": "已用字节数",
++  "bytes_reserved": "已预留字节数",
++  "evictions": "淘汰次数",
++  "capacity": "缓存池容量（字节）",
++  "capacity_help": "适用于所有挂载。设为 0 可关闭内容缓存的读写。",
++  "save_capacity": "保存容量",
++  "refresh": "刷新状态",
++  "clear_directory_content": "清除此目录的内容缓存",
++  "clear_mount_content": "清除此挂载的内容缓存",
++  "clear_pool": "清空所有内容缓存",
++  "clear_pool_confirm": "清空所有挂载的文件内容缓存？远端文件将保留。",
++  "job": {
++    "running": "正在重建",
++    "succeeded": "重建成功",
++    "failed": "重建失败",
++    "canceled": "重建已取消",
++    "interrupted": "重建已中断"
++  },
++  "daily_backup": "每日备份到 backup/YYYY-MM-DD.json（目录内可见）",
++  "rebuild_base": "重建基础版本",
++  "latest_backup": "最新备份（无备份时全量扫描）",
++  "full_scan": "远端全量扫描",
++  "other_date": "输入备份日期"
++}
+diff --git a/scripts/i18n.mjs b/scripts/i18n.mjs
+index ffaebdf..09c8fa1 100644
+--- a/scripts/i18n.mjs
++++ b/scripts/i18n.mjs
+@@ -20,3 +20,29 @@ langs
+     })
+     fs.copyFileSync(path.join(sourceDir, entry), path.join(langDir, entry))
+   })
++
++// Crowdin release bundles predate the cache settings on this branch.
++const chineseStorages = path.join(root, "zh-CN", "storages.json")
++if (fs.existsSync(chineseStorages)) {
++  const storages = JSON.parse(fs.readFileSync(chineseStorages, "utf8"))
++  storages.cache = JSON.parse(
++    fs.readFileSync(new URL("./cache.zh-CN.json", import.meta.url), "utf8"),
++  )
++  fs.writeFileSync(chineseStorages, JSON.stringify(storages, null, 2) + "\n")
++}
++
++const shardLabels = JSON.parse(
++  fs.readFileSync(new URL("./shards.zh-CN.json", import.meta.url), "utf8"),
++)
++for (const lang of langs.filter((lang) => lang !== "en")) {
++  const target = path.join(root, lang, "settings.json")
++  const settings = JSON.parse(fs.readFileSync(target, "utf8"))
++  const english = JSON.parse(
++    fs.readFileSync(path.join(sourceDir, "settings.json"), "utf8"),
++  )
++  for (const key of Object.keys(shardLabels)) {
++    if (lang === "zh-CN") settings[key] = shardLabels[key]
++    else settings[key] ??= english[key]
++  }
++  fs.writeFileSync(target, JSON.stringify(settings, null, 2) + "\n")
++}
+diff --git a/scripts/shards.zh-CN.json b/scripts/shards.zh-CN.json
+new file mode 100644
+index 0000000..a44946b
+--- /dev/null
++++ b/scripts/shards.zh-CN.json
+@@ -0,0 +1,16 @@
++{
++  "shard_recognize": "识别已有 chunks，保持新文件平铺写入",
++  "shard_write": "将新 UUID 文件写入 chunks/ 子目录",
++  "shard_hint": "仅此 S3 桶使用原对象 Key，网页和 WebDAV 显示物理目录。在桶根目录启用递归元数据索引，保存桶配置即可。关闭分片写入后仍可读取已有分片。",
++  "shard_root": "仅对桶根目录下的新文件分片",
++  "shard_allow": "允许手动迁移已有 UUID 文件",
++  "shard_save": "请先保存桶配置，再预览迁移。",
++  "shard_dir": "待迁移目录（相对桶根，留空表示桶根）",
++  "shard_preview": "预览下一批",
++  "shard_confirm": "将本批符合条件的 UUID 文件移动到网盘上的 chunks/ 子目录？",
++  "shard_candidates": "本批候选文件数",
++  "shard_next": "继续",
++  "shard_apply": "迁移本批文件",
++  "shard_moved": "已迁移文件数",
++  "shard_done": "已检查完此目录的索引。"
++}
+diff --git a/src/hooks/usePath.ts b/src/hooks/usePath.ts
+index 73c2763..d212fc8 100644
+--- a/src/hooks/usePath.ts
++++ b/src/hooks/usePath.ts
+@@ -77,6 +77,7 @@ export const usePath = () => {
+         new axios.CancelToken((c) => {
+           cancelList = c
+         }),
++        true,
+       )
+     },
+   )
+diff --git a/src/lang/en/settings.json b/src/lang/en/settings.json
+index 6148d1b..12d95ef 100755
+--- a/src/lang/en/settings.json
++++ b/src/lang/en/settings.json
+@@ -1,4 +1,18 @@
+ {
++  "shard_recognize": "Recognize existing chunks without enabling new shard writes",
++  "shard_write": "Write new UUID files under chunks/",
++  "shard_hint": "S3 keeps the original object keys. Web and WebDAV show the physical paths. Enable recursive metadata indexing at the bucket root and save the bucket settings. Turning off new shard writes keeps existing shards readable.",
++  "shard_root": "Shard new files only at the bucket root",
++  "shard_allow": "Allow manual migration of existing UUID files",
++  "shard_save": "Save the bucket before previewing migration.",
++  "shard_dir": "Directory relative to the bucket (leave empty for the root)",
++  "shard_preview": "Preview next batch",
++  "shard_confirm": "Move eligible UUID files in this batch to chunks/ on the remote storage?",
++  "shard_candidates": "Candidates in this batch:",
++  "shard_next": "Continue",
++  "shard_apply": "Migrate this batch",
++  "shard_moved": "Files moved:",
++  "shard_done": "Reached the end of this directory’s index.",
+   "123_temp_dir": "123 temp dir",
+   "allow_indexed": "Allow indexed",
+   "allow_mounted": "Allow mounted",
+diff --git a/src/lang/en/storages.json b/src/lang/en/storages.json
+index 3ce273c..e4c6e9a 100644
+--- a/src/lang/en/storages.json
++++ b/src/lang/en/storages.json
+@@ -61,5 +61,58 @@
+     "load_all": "Reload All",
+     "filter_by_driver": "Filter by driver",
+     "table_layout": "Table layout"
++  },
++  "cache": {
++    "title": "Persistent cache",
++    "no_mounts": "No mounts support persistent caching.",
++    "help": "Enter paths relative to this mount. The deepest matching rule takes precedence. Save rules before starting a rebuild.",
++    "directory": "Directory path",
++    "interval": "Rebuild interval in seconds (0 for manual, minimum 60)",
++    "max_object_bytes": "Maximum bytes per object (0 for 512 KiB)",
++    "recursive": "Include subdirectories",
++    "web_fast_list": "Fast web directory listing",
++    "web_fast_list_help": "Refresh the first five remote pages and reuse a matching cached tail for up to 10 minutes. Use Refresh for a complete rescan.",
++    "metadata": "Cache metadata",
++    "content": "Cache file content",
++    "upload": "Warm cache after verified uploads",
++    "remove_rule": "Remove rule",
++    "add_rule": "Add directory rule",
++    "index_entries": "Entries",
++    "hit_rate": "Hit rate",
++    "last_success": "Last successful rebuild",
++    "complete": "Complete",
++    "incomplete": "Incomplete",
++    "dirty": "Changes since last rebuild",
++    "pages": "Pages",
++    "directories": "Directories",
++    "rebuild": "Initialize or rebuild",
++    "cancel": "Cancel rebuild",
++    "clear_metadata": "Clear metadata index",
++    "clear_metadata_confirm": "Clear the metadata index for this rule? Remote files will be kept.",
++    "status_unavailable": "Cache status is unavailable. Save an enabled rule and try again.",
++    "pool": "Global content cache",
++    "bytes_used": "Used bytes",
++    "bytes_reserved": "Reserved bytes",
++    "evictions": "Evictions",
++    "capacity": "Pool capacity in bytes",
++    "capacity_help": "Applies to all mounts. Set to 0 to disable content reads and writes.",
++    "save_capacity": "Save capacity",
++    "refresh": "Refresh status",
++    "clear_directory_content": "Clear content for this directory",
++    "clear_mount_content": "Clear content for this mount",
++    "clear_pool": "Clear all cached content",
++    "clear_pool_confirm": "Clear cached file content for all mounts? Remote files will be kept.",
++    "job": {
++      "running": "Rebuild running",
++      "succeeded": "Rebuild succeeded",
++      "failed": "Rebuild failed",
++      "canceled": "Rebuild canceled",
++      "interrupted": "Rebuild interrupted"
++    },
++    "daily_backup": "Daily metadata backup to backup/YYYY-MM-DD.json (visible in this directory)",
++    "rebuild_base": "Rebuild from",
++    "latest_backup": "Latest backup (full scan if unavailable)",
++    "full_scan": "Full remote scan",
++    "other_date": "Enter backup date"
+   }
+ }
+diff --git a/src/pages/manage/routes.tsx b/src/pages/manage/routes.tsx
+index a006eda..bbb7f78 100644
+--- a/src/pages/manage/routes.tsx
++++ b/src/pages/manage/routes.tsx
+@@ -77,7 +77,12 @@ const Placeholder = (props: { title: string; to: string }) => {
+  */
+ const withAdminGuard = (to: string, component: Component) => {
+   // 站点设置与媒体库后台都只对管理员开放；其余页面（个人资料 / 2FA 等）保持原样
+-  if (!to.startsWith("/media") && !to.startsWith("/settings")) return component
++  if (
++    to !== "/persistent-cache" &&
++    !to.startsWith("/media") &&
++    !to.startsWith("/settings")
++  )
++    return component
+   return () => (
+     <MustAdmin>
+       <Dynamic component={component} />
+diff --git a/src/pages/manage/settings/S3.tsx b/src/pages/manage/settings/S3.tsx
+index dec1a9f..b646e83 100644
+--- a/src/pages/manage/settings/S3.tsx
++++ b/src/pages/manage/settings/S3.tsx
+@@ -13,10 +13,11 @@ import { createSignal, Index, Show } from "solid-js"
+ import { Item } from "./SettingItem"
+ import { ResponsiveGrid } from "../common/ResponsiveGrid"
+ import S3Buckets from "./S3Buckets"
++import type { S3Bucket } from "./S3BucketItem"
+ import crypto from "crypto-js"
+ import { setSettings as renewSettings } from "~/store"
+ 
+-const bucket_parse = (settings: SettingItem[]) => {
++const bucket_parse = (settings: SettingItem[]): S3Bucket[] => {
+   const string = { ...settings.find((i) => i.key === "s3_buckets")! }
+   if (!string.value) return []
+   return JSON.parse(string.value)
+@@ -29,9 +30,13 @@ const S3Settings = () => {
+     r.get(`/admin/setting/list?group=${Group.S3}`),
+   )
+   const [settings, setSettings] = createStore<SettingItem[]>([])
++  const [savedBuckets, setSavedBuckets] = createSignal<S3Bucket[]>([])
+   const refresh = async () => {
+     const resp = await getSettings()
+-    handleResp<SettingItem[]>(resp, setSettings)
++    handleResp<SettingItem[]>(resp, (items) => {
++      setSettings(items)
++      setSavedBuckets(bucket_parse(items))
++    })
+   }
+   refresh()
+   const [saveLoading, saveSettings] = useFetch((): PEmptyResp =>
+@@ -89,7 +94,11 @@ const S3Settings = () => {
+           {t("settings.s3_generate")}
+         </Button>
+         <Heading>{t("settings.s3_restart_to_apply")}</Heading>
+-        <S3Buckets buckets={bucket_parse(settings)} setSettings={setSettings} />
++        <S3Buckets
++          savedBuckets={savedBuckets()}
++          buckets={bucket_parse(settings)}
++          setSettings={setSettings}
++        />
+       </ResponsiveGrid>
+       <HStack spacing="$2">
+         <Button
+@@ -118,6 +127,7 @@ const S3Settings = () => {
+             }
+             const resp = await saveSettings()
+             handleResp(resp, async () => {
++              setSavedBuckets(buckets)
+               notify.success(t("global.save_success"))
+               handleRespWithoutAuthAndNotify(
+                 (await r.get("/public/settings")) as Resp<
+diff --git a/src/pages/manage/settings/S3BucketItem.tsx b/src/pages/manage/settings/S3BucketItem.tsx
+index e778281..e00b5ef 100644
+--- a/src/pages/manage/settings/S3BucketItem.tsx
++++ b/src/pages/manage/settings/S3BucketItem.tsx
+@@ -1,19 +1,33 @@
+ import { Button, FormControl, FormLabel, Input, Stack } from "@hope-ui/solid"
++import { Show } from "solid-js"
++import { ShardMigration } from "./ShardMigration"
+ import { FolderChooseInput } from "~/components"
+ import { useT } from "~/hooks"
+ 
+ export type S3Bucket = {
+   name: string
+   path: string
++  uuid_layout?: {
++    write?: boolean
++    root_only?: boolean
++    allow_migration?: boolean
++  }
+ }
+ 
+-type props = S3Bucket & {
++type props = {
++  bucket: S3Bucket
++  saved: boolean
+   onChange: (val: S3Bucket) => void
+   onDelete: () => void
+ }
+ 
+ export const S3BucketItem = (props: props) => {
+   const t = useT()
++  const updateLayout = (change: NonNullable<S3Bucket["uuid_layout"]>) =>
++    props.onChange({
++      ...props.bucket,
++      uuid_layout: { ...props.bucket.uuid_layout, ...change },
++    })
+   return (
+     <Stack
+       w="$full"
+@@ -21,7 +35,7 @@ export const S3BucketItem = (props: props) => {
+       shadow="$md"
+       rounded="$lg"
+       p="$2"
+-      direction={{ "@initial": "column", "@xl": "row" }}
++      direction="column"
+       spacing="$2"
+     >
+       <FormControl w="$full" display="flex" flexDirection="column" required>
+@@ -30,9 +44,9 @@ export const S3BucketItem = (props: props) => {
+         </FormLabel>
+         <Input
+           id="name"
+-          value={props.name}
++          value={props.bucket.name}
+           onChange={(e) =>
+-            props.onChange({ ...props, name: e.currentTarget.value })
++            props.onChange({ ...props.bucket, name: e.currentTarget.value })
+           }
+         />
+       </FormControl>
+@@ -43,11 +57,55 @@ export const S3BucketItem = (props: props) => {
+         </FormLabel>
+         <FolderChooseInput
+           id="path"
+-          value={props.path}
+-          onChange={(e) => props.onChange({ ...props, path: e })}
++          value={props.bucket.path}
++          onChange={(e) => props.onChange({ ...props.bucket, path: e })}
+         />
+       </FormControl>
+ 
++      <label>
++        <input
++          type="checkbox"
++          checked={props.bucket.uuid_layout?.write ?? false}
++          onChange={(e) => updateLayout({ write: e.currentTarget.checked })}
++        />{" "}
++        {t("settings.shard_write")}
++      </label>
++      <Show when={!props.bucket.uuid_layout}>
++        <Button onClick={() => updateLayout({ write: false })}>
++          {t("settings.shard_recognize")}
++        </Button>
++      </Show>
++      <Show when={props.bucket.uuid_layout}>
++        <small>{t("settings.shard_hint")}</small>
++        <label>
++          <input
++            type="checkbox"
++            checked={props.bucket.uuid_layout?.root_only ?? false}
++            onChange={(e) =>
++              updateLayout({ root_only: e.currentTarget.checked })
++            }
++          />{" "}
++          {t("settings.shard_root")}
++        </label>
++        <label>
++          <input
++            type="checkbox"
++            checked={props.bucket.uuid_layout?.allow_migration ?? false}
++            onChange={(e) =>
++              updateLayout({ allow_migration: e.currentTarget.checked })
++            }
++          />{" "}
++          {t("settings.shard_allow")}
++        </label>
++        <Show when={props.bucket.uuid_layout?.allow_migration}>
++          <Show
++            when={props.saved}
++            fallback={<small>{t("settings.shard_save")}</small>}
++          >
++            <ShardMigration bucket={props.bucket} />
++          </Show>
++        </Show>
++      </Show>
+       <Stack
+         direction={{ "@initial": "row", "@xl": "column" }}
+         justifyContent={{ "@xl": "center" }}
+diff --git a/src/pages/manage/settings/S3Buckets.tsx b/src/pages/manage/settings/S3Buckets.tsx
+index 20229fa..ed656c7 100644
+--- a/src/pages/manage/settings/S3Buckets.tsx
++++ b/src/pages/manage/settings/S3Buckets.tsx
+@@ -6,13 +6,13 @@ import { S3BucketItem, S3Bucket } from "./S3BucketItem"
+ import { useT } from "~/hooks"
+ 
+ export type S3BucketsProps = {
++  savedBuckets: S3Bucket[]
+   buckets: S3Bucket[]
+   setSettings: SetStoreFunction<SettingItem[]>
+ }
+ 
+ const S3Buckets = (props: S3BucketsProps) => {
+   const t = useT()
+-  console.log(props.buckets)
+   return (
+     <VStack alignItems="start" w="$full">
+       <FormLabel display="flex" alignItems="center">
+@@ -25,22 +25,23 @@ const S3Buckets = (props: S3BucketsProps) => {
+             "value",
+             JSON.stringify([...props.buckets, { name: "", path: "" }]),
+           )
+-          console.log(props.buckets)
+         }}
+       >
+         {t("global.add")}
+       </Button>
+       <For each={props.buckets}>
+-        {(item) => (
++        {(item, index) => (
+           <S3BucketItem
+-            {...item}
++            bucket={item}
++            saved={props.savedBuckets.some(
++              (b) => JSON.stringify(b) === JSON.stringify(item),
++            )}
+             onChange={(val) => {
+-              console.log(val)
+               props.setSettings(
+                 (i) => i.key === "s3_buckets",
+                 "value",
+                 JSON.stringify(
+-                  props.buckets.map((b) => (b.name === item.name ? val : b)),
++                  props.buckets.map((b, i) => (i === index() ? val : b)),
+                 ),
+               )
+             }}
+@@ -48,9 +49,7 @@ const S3Buckets = (props: S3BucketsProps) => {
+               props.setSettings(
+                 (i) => i.key === "s3_buckets",
+                 "value",
+-                JSON.stringify(
+-                  props.buckets.filter((b) => b.name !== item.name),
+-                ),
++                JSON.stringify(props.buckets.filter((_, i) => i !== index())),
+               )
+             }}
+           />
+diff --git a/src/pages/manage/settings/ShardMigration.tsx b/src/pages/manage/settings/ShardMigration.tsx
+new file mode 100644
+index 0000000..6a1d5c2
+--- /dev/null
++++ b/src/pages/manage/settings/ShardMigration.tsx
+@@ -0,0 +1,129 @@
++import { Button, Input, Text, VStack } from "@hope-ui/solid"
++import { createSignal, Show } from "solid-js"
++import { useT } from "~/hooks"
++import { r } from "~/utils"
++import type { Resp } from "~/types"
++import type { S3Bucket } from "./S3BucketItem"
++
++type Batch = {
++  preview_token: string
++  candidates: string[] | null
++  next: string
++  done: boolean
++  moved: number
++}
++
++export const ShardMigration = (props: { bucket: S3Bucket }) => {
++  const t = useT()
++  const [directory, setDirectory] = createSignal("")
++  const [after, setAfter] = createSignal("")
++  const [preview, setPreview] = createSignal<Batch>()
++  const [busy, setBusy] = createSignal(false)
++  const [done, setDone] = createSignal(false)
++  const [moved, setMoved] = createSignal(0)
++  const [error, setError] = createSignal("")
++  const advance = (result: Batch) => {
++    setPreview(undefined)
++    setAfter(result.next)
++    setDone(result.done)
++  }
++  const run = async (apply: boolean) => {
++    if (busy() || (apply && !preview()?.candidates?.length)) return
++    if (apply && !window.confirm(t("settings.shard_confirm"))) return
++    setBusy(true)
++    setError("")
++    try {
++      const response: Resp<Batch> & { error?: string; progress?: Batch } =
++        await r.post(
++          "/admin/s3/uuid_migrate",
++          {
++            bucket: props.bucket.name,
++            directory: directory(),
++            after: after(),
++            limit: 25,
++            apply,
++            preview_token: apply ? preview()?.preview_token : undefined,
++          },
++          {
++            validateStatus: (status) =>
++              status === 409 || (status >= 200 && status < 300),
++          },
++        )
++      if (response.code !== 200) {
++        setPreview(undefined)
++        if (apply && response.progress)
++          setMoved((n) => n + response.progress!.moved)
++        setError(response.error || response.message)
++        return
++      }
++      if (apply) {
++        setMoved((n) => n + response.data.moved)
++        advance(response.data)
++      } else setPreview(response.data)
++    } catch (e) {
++      setPreview(undefined)
++      setError(String(e))
++    } finally {
++      setBusy(false)
++    }
++  }
++  return (
++    <VStack alignItems="start" spacing="$2">
++      <Show when={!props.bucket.uuid_layout?.root_only}>
++        <label>
++          {t("settings.shard_dir")}
++          <Input
++            value={directory()}
++            disabled={busy()}
++            onInput={(e) => {
++              setDirectory(e.currentTarget.value)
++              setAfter("")
++              setDone(false)
++              setMoved(0)
++              setPreview(undefined)
++              setError("")
++            }}
++          />
++        </label>
++      </Show>
++      <Show when={!done() && !preview()}>
++        <Button disabled={busy()} onClick={() => run(false)}>
++          {t("settings.shard_preview")}
++        </Button>
++      </Show>
++      <Show when={preview()}>
++        {(batch) => (
++          <>
++            <Text>
++              {t("settings.shard_candidates")} {batch().candidates?.length ?? 0}
++            </Text>
++            <pre>{batch().candidates?.join("\n")}</pre>
++            <Show
++              when={batch().candidates?.length}
++              fallback={
++                <Button onClick={() => advance(batch())}>
++                  {t("settings.shard_next")}
++                </Button>
++              }
++            >
++              <Button disabled={busy()} onClick={() => run(true)}>
++                {t("settings.shard_apply")}
++              </Button>
++            </Show>
++          </>
++        )}
++      </Show>
++      <Show when={moved() > 0}>
++        <Text>
++          {t("settings.shard_moved")} {moved()}
++        </Text>
++      </Show>
++      <Show when={done()}>
++        <Text>{t("settings.shard_done")}</Text>
++      </Show>
++      <Show when={error()}>
++        <Text role="alert">{error()}</Text>
++      </Show>
++    </VStack>
++  )
++}
+diff --git a/src/pages/manage/sidemenu_items.tsx b/src/pages/manage/sidemenu_items.tsx
+index 6df7bb4..1fb1495 100644
+--- a/src/pages/manage/sidemenu_items.tsx
++++ b/src/pages/manage/sidemenu_items.tsx
+@@ -219,6 +219,13 @@ export const side_menu_items: SideMenuItem[] = [
+     to: "/@manage/metas",
+     component: lazy(() => import("./metas/Metas")),
+   },
++  {
++    title: "storages.cache.title",
++    icon: CgDatabase,
++    to: "/@manage/persistent-cache",
++    backend: ["go"],
++    component: lazy(() => import("./storages/CacheManager")),
++  },
+   {
+     title: "manage.sidemenu.indexes",
+     icon: BsSearch,
+diff --git a/src/pages/manage/storages/AddOrEdit.tsx b/src/pages/manage/storages/AddOrEdit.tsx
+index 6f64119..420df56 100644
+--- a/src/pages/manage/storages/AddOrEdit.tsx
++++ b/src/pages/manage/storages/AddOrEdit.tsx
+@@ -20,6 +20,7 @@ import {
+ } from "~/types"
+ import { createStore, produce } from "solid-js/store"
+ import { Item } from "./Item"
++import { PersistentCache } from "./PersistentCache"
+ import { ResponsiveGrid } from "../common/ResponsiveGrid"
+ 
+ interface DriverInfo {
+@@ -64,6 +65,10 @@ const AddOrEdit = () => {
+     true,
+   )
+   const [drivers, setDrivers] = createSignal<Drivers>({})
++  const [savedCache, setSavedCache] = createSignal<{
++    mount: string
++    value?: string
++  }>()
+   const initAdd = async () => {
+     const resp = await loadDrivers()
+     handleResp(resp, setDrivers)
+@@ -82,6 +87,10 @@ const AddOrEdit = () => {
+     const storageResp = await loadStorage()
+     handleResp(storageResp, async (storageData) => {
+       setStorage(storageData)
++      setSavedCache({
++        mount: storageData.disabled ? "" : storageData.mount_path,
++        value: storageData.persistent_cache_policies,
++      })
+       setAddition(JSON.parse(storageData.addition))
+       const driverResp = await loadDriver()
+       handleResp(driverResp, (driverData) =>
+@@ -160,7 +169,11 @@ const AddOrEdit = () => {
+       </VStack>
+       <ResponsiveGrid>
+         <Show when={drivers()[storage.driver]}>
+-          <For each={drivers()[storage.driver].common}>
++          <For
++            each={drivers()[storage.driver].common.filter(
++              (item) => item.name !== "persistent_cache_policies",
++            )}
++          >
+             {(item) => (
+               <Item
+                 {...item}
+@@ -186,6 +199,30 @@ const AddOrEdit = () => {
+           </For>
+         </Show>
+       </ResponsiveGrid>
++      <Show
++        when={drivers()[storage.driver]?.common.some(
++          (item) => item.name === "persistent_cache_policies",
++        )}
++      >
++        <Show
++          when={id}
++          fallback={
++            <PersistentCache
++              value={storage.persistent_cache_policies}
++              webFastListSupported={["Quark", "UC"].includes(storage.driver)}
++              savedMount={savedCache()?.mount}
++              savedValue={savedCache()?.value}
++              onChange={(value) =>
++                setStorage("persistent_cache_policies", value)
++              }
++            />
++          }
++        >
++          <Button onClick={() => to(`/@manage/persistent-cache?mount=${id}`)}>
++            {t("storages.cache.title")}
++          </Button>
++        </Show>
++      </Show>
+       <HStack
+         mt="$2"
+         spacing="$2"
+diff --git a/src/pages/manage/storages/CacheManager.tsx b/src/pages/manage/storages/CacheManager.tsx
+new file mode 100644
+index 0000000..2ac927f
+--- /dev/null
++++ b/src/pages/manage/storages/CacheManager.tsx
+@@ -0,0 +1,111 @@
++import { Button, FormControl, FormLabel, Text, VStack } from "@hope-ui/solid"
++import { createSignal, For, onMount, Show } from "solid-js"
++import { useManageTitle, useRouter, useT } from "~/hooks"
++import type { Resp } from "~/types"
++import { handleResp, notify, r } from "~/utils"
++import { PersistentCache } from "./PersistentCache"
++
++type Mount = {
++  id: number
++  mount: string
++  driver: string
++  disabled: boolean
++  policies: string
++  revision: string
++}
++
++export default function CacheManager() {
++  useManageTitle("storages.cache.title")
++  const t = useT()
++  const { searchParams } = useRouter()
++  const [mounts, setMounts] = createSignal<Mount[]>([])
++  const [selected, setSelected] = createSignal<number>()
++  const [drafts, setDrafts] = createSignal<Record<number, string>>({})
++  const [saving, setSaving] = createSignal(false)
++  const [loaded, setLoaded] = createSignal(false)
++  onMount(async () => {
++    const resp: Resp<Mount[]> = await r.get("/admin/persistent_cache/mounts")
++    handleResp(resp, (items) => {
++      setMounts(items)
++      setSelected(
++        items.find((m) => m.id === Number(searchParams.mount))?.id ??
++          items[0]?.id,
++      )
++      setLoaded(true)
++    })
++  })
++  const current = () => mounts().find((m) => m.id === selected())
++  const save = async (mount: Mount) => {
++    const policies = drafts()[mount.id]
++    setSaving(true)
++    try {
++      const resp: Resp<{ revision: string }> = await r.post(
++        "/admin/persistent_cache/policies",
++        {
++          id: mount.id,
++          revision: mount.revision,
++          policies,
++        },
++      )
++      handleResp(resp, ({ revision }) => {
++        setMounts((items) =>
++          items.map((m) =>
++            m.id === mount.id ? { ...m, policies, revision } : m,
++          ),
++        )
++        notify.success(t("global.save_success"))
++      })
++    } finally {
++      setSaving(false)
++    }
++  }
++  return (
++    <VStack alignItems="start" spacing="$3">
++      <FormControl>
++        <FormLabel for="cache-mount">
++          {t("storages.common.mount_path")}
++        </FormLabel>
++        <select
++          id="cache-mount"
++          value={selected() ?? ""}
++          disabled={saving() || !mounts().length}
++          onChange={(e) => setSelected(Number(e.currentTarget.value))}
++        >
++          <For each={mounts()}>
++            {(m) => (
++              <option value={m.id} selected={m.id === selected()}>
++                {m.mount} · {m.driver}
++              </option>
++            )}
++          </For>
++        </select>
++      </FormControl>
++      <Show when={loaded() && !mounts().length}>
++        <Text>{t("storages.cache.no_mounts")}</Text>
++      </Show>
++      <Show when={current()} keyed>
++        {(m) => (
++          <>
++            <PersistentCache
++              value={drafts()[m.id] ?? m.policies}
++              savedValue={m.policies}
++              savedMount={m.disabled ? "" : m.mount}
++              webFastListSupported={["Quark", "UC"].includes(m.driver)}
++              onChange={(value) =>
++                setDrafts((old) => ({ ...old, [m.id]: value }))
++              }
++            />
++            <Button
++              colorScheme="accent"
++              loading={saving()}
++              disabled={(drafts()[m.id] ?? m.policies) === m.policies}
++              onClick={() => save(m)}
++            >
++              {t("global.save")}
++            </Button>
++          </>
++        )}
++      </Show>
++    </VStack>
++  )
++}
+diff --git a/src/pages/manage/storages/PersistentCache.tsx b/src/pages/manage/storages/PersistentCache.tsx
+new file mode 100644
+index 0000000..e9e7be2
+--- /dev/null
++++ b/src/pages/manage/storages/PersistentCache.tsx
+@@ -0,0 +1,633 @@
++import {
++  Box,
++  Button,
++  FormControl,
++  FormHelperText,
++  FormLabel,
++  Heading,
++  HStack,
++  Input,
++  Text,
++  VStack,
++} from "@hope-ui/solid"
++import {
++  createEffect,
++  createMemo,
++  createResource,
++  createSignal,
++  Index,
++  onCleanup,
++  Show,
++} from "solid-js"
++import { useT } from "~/hooks"
++import type { PResp, Resp } from "~/types"
++import { handleResp, notify, r } from "~/utils"
++import { ResponsiveGrid } from "../common/ResponsiveGrid"
++
++type CachePolicy = {
++  path: string
++  recursive: boolean
++  metadata: boolean
++  web_fast_list?: boolean
++  content: boolean
++  rebuild_interval_seconds?: number
++  max_object_bytes?: number
++  cache_on_upload?: boolean
++}
++
++type MetadataStatus = {
++  backup?: { enabled: boolean; versions: string[] | null; last_error?: string }
++  objects: number
++  complete: boolean
++  dirty: boolean
++  last_success_unix: number
++  last_state?: string
++  last_error?: string
++  hits: number
++  misses: number
++  job?: {
++    state: string
++    pages: number
++    directories: number
++    objects: number
++  }
++}
++
++type PoolStatus = {
++  bytes: number
++  reserved: number
++  max_bytes: number
++  hits: number
++  misses: number
++  evictions: number
++}
++
++const base = "/admin/persistent_cache"
++const policiesFrom = (raw: string | undefined): CachePolicy[] => {
++  try {
++    const parsed = JSON.parse(raw || "[]")
++    return Array.isArray(parsed) ? parsed : []
++  } catch {
++    return []
++  }
++}
++const hitRate = (hits: number, misses: number) =>
++  hits + misses ? ((100 * hits) / (hits + misses)).toFixed(1) : "0.0"
++
++async function fetchData<T>(request: PResp<T>): Promise<T | undefined> {
++  try {
++    const response = await request
++    if (response.code === 200) return response.data
++    if (response.code === 401) handleResp(response)
++  } catch {
++    // The request interceptor handles connection failures.
++  }
++}
++
++function PolicyStatus(props: { mount: string; scope: string }) {
++  const t = useT()
++  const query = () => ({ mount_path: props.mount, scope: props.scope })
++  const [status, setStatus] = createSignal<MetadataStatus>()
++  const [refreshToken, setRefreshToken] = createSignal(0)
++  const [unavailable, setUnavailable] = createSignal(false)
++  const [busy, setBusy] = createSignal(false)
++  const [baseVersion, setBaseVersion] = createSignal("latest")
++  const [customDate, setCustomDate] = createSignal("")
++  const configureBackup = async (enabled: boolean) => {
++    setBusy(true)
++    try {
++      handleResp(
++        await r.post<unknown, Resp<unknown>>(`${base}/backup`, {
++          ...query(),
++          enabled,
++        }),
++      )
++      setRefreshToken((v) => v + 1)
++    } finally {
++      setBusy(false)
++    }
++  }
++  createEffect(() => {
++    const params = query()
++    refreshToken()
++    let timer: ReturnType<typeof setTimeout>
++    const controller = new AbortController()
++    const poll = async () => {
++      const next = await fetchData<MetadataStatus>(
++        r.get(`${base}/status`, { params, signal: controller.signal }),
++      )
++      if (controller.signal.aborted) return
++      setUnavailable(!next)
++      if (next) setStatus(next)
++      if (next?.job?.state === "running" || !next)
++        timer = setTimeout(poll, next ? 1500 : 5000)
++      else if (next.backup?.enabled) timer = setTimeout(poll, 60000)
++    }
++    void poll()
++    onCleanup(() => {
++      clearTimeout(timer)
++      controller.abort()
++    })
++  })
++  const action = async (name: "rebuild" | "cancel" | "clear") => {
++    if (
++      name === "clear" &&
++      !window.confirm(t("storages.cache.clear_metadata_confirm"))
++    )
++      return
++    setBusy(true)
++    try {
++      handleResp(
++        await r.post<unknown, Resp<unknown>>(`${base}/${name}`, {
++          ...query(),
++          confirm: name === "clear",
++          base: baseVersion() === "date" ? customDate() : baseVersion(),
++        }),
++      )
++      setRefreshToken((v) => v + 1)
++    } finally {
++      setBusy(false)
++    }
++  }
++  return (
++    <VStack alignItems="start" spacing="$2" w="$full">
++      <Show when={status()}>
++        {(value) => (
++          <>
++            <Text size="sm">
++              {t("storages.cache.index_entries")}{" "}
++              {value().objects.toLocaleString()}
++              {" · "}
++              {t(
++                `storages.cache.${value().complete ? "complete" : value().dirty ? "dirty" : "incomplete"}`,
++              )}
++              {" · "}
++              {t("storages.cache.hit_rate")}{" "}
++              {hitRate(value().hits, value().misses)}%
++            </Text>
++            <Text size="sm">
++              {t("storages.cache.last_success")}{" "}
++              {value().last_success_unix
++                ? new Date(value().last_success_unix * 1000).toLocaleString()
++                : "—"}
++            </Text>
++            <Show when={value().backup}>
++              {(backup) => (
++                <>
++                  <label>
++                    <input
++                      type="checkbox"
++                      checked={backup().enabled}
++                      disabled={busy()}
++                      onChange={(e) =>
++                        void configureBackup(e.currentTarget.checked)
++                      }
++                    />{" "}
++                    {t("storages.cache.daily_backup")}
++                  </label>
++                  <label>
++                    {t("storages.cache.rebuild_base")}{" "}
++                    <select
++                      value={baseVersion()}
++                      onChange={(e) => setBaseVersion(e.currentTarget.value)}
++                    >
++                      <option value="latest">
++                        {t("storages.cache.latest_backup")}
++                      </option>
++                      <option value="full">
++                        {t("storages.cache.full_scan")}
++                      </option>
++                      <option value="date">
++                        {t("storages.cache.other_date")}
++                      </option>
++                      {(backup().versions || []).map((v) => (
++                        <option value={v}>{v}</option>
++                      ))}
++                    </select>
++                  </label>
++                  <Show when={baseVersion() === "date"}>
++                    <input
++                      aria-label={t("storages.cache.other_date")}
++                      type="date"
++                      value={customDate()}
++                      onInput={(e) => setCustomDate(e.currentTarget.value)}
++                    />
++                  </Show>
++                  <Show when={backup().last_error}>
++                    <Text size="sm" color="$danger10">
++                      {backup().last_error}
++                    </Text>
++                  </Show>
++                </>
++              )}
++            </Show>
++            <Show when={value().job}>
++              {(job) => (
++                <Text size="sm">
++                  {t(`storages.cache.job.${job().state}`)}
++                  {" · "}
++                  {t("storages.cache.pages")} {job().pages}
++                  {" · "}
++                  {t("storages.cache.directories")} {job().directories}
++                  {" · "}
++                  {t("storages.cache.index_entries")} {job().objects}
++                </Text>
++              )}
++            </Show>
++            <Show when={value().last_error}>
++              <Text size="sm" color="$danger10">
++                {value().last_error}
++              </Text>
++            </Show>
++          </>
++        )}
++      </Show>
++      <Show when={unavailable()}>
++        <Text size="sm">{t("storages.cache.status_unavailable")}</Text>
++      </Show>
++      <HStack gap="$2" flexWrap="wrap">
++        <Button
++          size="sm"
++          loading={busy()}
++          disabled={
++            status()?.job?.state === "running" ||
++            (baseVersion() === "date" && !customDate())
++          }
++          onClick={() => action("rebuild")}
++        >
++          {t("storages.cache.rebuild")}
++        </Button>
++        <Show when={status()?.job?.state === "running"}>
++          <Button size="sm" loading={busy()} onClick={() => action("cancel")}>
++            {t("storages.cache.cancel")}
++          </Button>
++        </Show>
++        <Button
++          size="sm"
++          variant="outline"
++          loading={busy()}
++          disabled={status()?.job?.state === "running"}
++          onClick={() => action("clear")}
++        >
++          {t("storages.cache.clear_metadata")}
++        </Button>
++      </HStack>
++    </VStack>
++  )
++}
++
++function ContentPool(props: { mount: string }) {
++  const t = useT()
++  const [stats, { refetch }] = createResource(() =>
++    fetchData<PoolStatus>(r.get(`${base}/content/status`)),
++  )
++  const [capacity, setCapacity] = createSignal<number>()
++  const [busy, setBusy] = createSignal(false)
++  const operate = async (
++    action: "configure" | "clear",
++    payload: Record<string, string | number>,
++  ) => {
++    setBusy(true)
++    try {
++      handleResp(
++        await r.post<unknown, Resp<unknown>>(
++          `${base}/content/${action}`,
++          payload,
++        ),
++        () => {
++          notify.success(t("global.save_success"))
++        },
++      )
++      if (action === "configure") setCapacity(undefined)
++      await refetch()
++    } finally {
++      setBusy(false)
++    }
++  }
++  return (
++    <Box
++      borderWidth="1px"
++      borderColor="$neutral6"
++      rounded="$md"
++      p="$3"
++      w="$full"
++    >
++      <VStack alignItems="start" spacing="$2">
++        <Heading size="sm">{t("storages.cache.pool")}</Heading>
++        <Show
++          when={stats()}
++          keyed
++          fallback={
++            <Text size="sm">{t("storages.cache.status_unavailable")}</Text>
++          }
++        >
++          {(value) => (
++            <Text size="sm">
++              {t("storages.cache.bytes_used")} {value.bytes.toLocaleString()}
++              {" · "}
++              {t("storages.cache.bytes_reserved")}{" "}
++              {value.reserved.toLocaleString()}
++              {" · "}
++              {t("storages.cache.hit_rate")} {hitRate(value.hits, value.misses)}
++              %{" · "}
++              {t("storages.cache.evictions")} {value.evictions}
++            </Text>
++          )}
++        </Show>
++        <FormControl>
++          <FormLabel for="cache-pool-bytes">
++            {t("storages.cache.capacity")}
++          </FormLabel>
++          <Input
++            id="cache-pool-bytes"
++            type="number"
++            min={0}
++            max={2 ** 40}
++            value={capacity() ?? stats()?.max_bytes ?? ""}
++            onInput={(e) => setCapacity(e.currentTarget.valueAsNumber)}
++          />
++          <FormHelperText>{t("storages.cache.capacity_help")}</FormHelperText>
++        </FormControl>
++        <HStack gap="$2" flexWrap="wrap">
++          <Button
++            size="sm"
++            loading={busy()}
++            disabled={
++              !Number.isSafeInteger(capacity()) ||
++              capacity()! < 0 ||
++              capacity()! > 2 ** 40
++            }
++            onClick={() => operate("configure", { max_bytes: capacity()! })}
++          >
++            {t("storages.cache.save_capacity")}
++          </Button>
++          <Button
++            size="sm"
++            variant="outline"
++            loading={busy()}
++            onClick={() => void refetch()}
++          >
++            {t("storages.cache.refresh")}
++          </Button>
++          <Button
++            size="sm"
++            variant="outline"
++            loading={busy()}
++            onClick={() =>
++              operate("clear", { mount_path: props.mount, scope: "/" })
++            }
++          >
++            {t("storages.cache.clear_mount_content")}
++          </Button>
++          <Button
++            size="sm"
++            variant="outline"
++            loading={busy()}
++            onClick={() => {
++              if (window.confirm(t("storages.cache.clear_pool_confirm")))
++                void operate("clear", {})
++            }}
++          >
++            {t("storages.cache.clear_pool")}
++          </Button>
++        </HStack>
++      </VStack>
++    </Box>
++  )
++}
++
++function ClearDirectoryContent(props: { mount: string; scope: string }) {
++  const t = useT()
++  const [busy, setBusy] = createSignal(false)
++  return (
++    <Button
++      size="sm"
++      variant="outline"
++      loading={busy()}
++      onClick={async () => {
++        setBusy(true)
++        try {
++          handleResp(
++            await r.post<unknown, Resp<unknown>>(`${base}/content/clear`, {
++              mount_path: props.mount,
++              scope: props.scope,
++            }),
++            () => notify.success(t("global.save_success")),
++          )
++        } finally {
++          setBusy(false)
++        }
++      }}
++    >
++      {t("storages.cache.clear_directory_content")}
++    </Button>
++  )
++}
++
++export function PersistentCache(props: {
++  value: string | undefined
++  webFastListSupported?: boolean
++  savedMount?: string
++  savedValue?: string
++  onChange: (value: string) => void
++}) {
++  const t = useT()
++  const policies = createMemo(() => policiesFrom(props.value))
++  const saved = createMemo(() => policiesFrom(props.savedValue))
++  const [showPool, setShowPool] = createSignal(false)
++  const update = (rows: CachePolicy[]) =>
++    props.onChange(rows.length ? JSON.stringify(rows) : "")
++  const patch = (i: number, values: Partial<CachePolicy>) =>
++    update(
++      policies().map((policy, index) =>
++        index === i ? { ...policy, ...values } : policy,
++      ),
++    )
++  return (
++    <VStack alignItems="start" spacing="$3" mt="$4" w="$full">
++      <Heading size="lg">{t("storages.cache.title")}</Heading>
++      <Text size="sm">{t("storages.cache.help")}</Text>
++      <Index each={policies()}>
++        {(policy, i) => (
++          <Box
++            borderWidth="1px"
++            borderColor="$neutral6"
++            rounded="$md"
++            p="$3"
++            w="$full"
++          >
++            <VStack alignItems="start" spacing="$3">
++              <ResponsiveGrid>
++                <FormControl>
++                  <FormLabel for={`cache-path-${i}`}>
++                    {t("storages.cache.directory")}
++                  </FormLabel>
++                  <Input
++                    id={`cache-path-${i}`}
++                    value={policy().path}
++                    onInput={(e) => patch(i, { path: e.currentTarget.value })}
++                  />
++                </FormControl>
++                <Show when={policy().metadata}>
++                  <FormControl>
++                    <FormLabel for={`cache-interval-${i}`}>
++                      {t("storages.cache.interval")}
++                    </FormLabel>
++                    <Input
++                      id={`cache-interval-${i}`}
++                      type="number"
++                      min={0}
++                      max={31_536_000}
++                      value={policy().rebuild_interval_seconds ?? 0}
++                      onInput={(e) =>
++                        patch(i, {
++                          rebuild_interval_seconds:
++                            e.currentTarget.valueAsNumber || 0,
++                        })
++                      }
++                    />
++                  </FormControl>
++                </Show>
++                <Show when={policy().content}>
++                  <FormControl>
++                    <FormLabel for={`cache-object-bytes-${i}`}>
++                      {t("storages.cache.max_object_bytes")}
++                    </FormLabel>
++                    <Input
++                      id={`cache-object-bytes-${i}`}
++                      type="number"
++                      min={0}
++                      max={32 * 2 ** 20}
++                      value={policy().max_object_bytes ?? 524288}
++                      onInput={(e) =>
++                        patch(i, {
++                          max_object_bytes: e.currentTarget.valueAsNumber || 0,
++                        })
++                      }
++                    />
++                  </FormControl>
++                </Show>
++              </ResponsiveGrid>
++              <HStack gap="$3" flexWrap="wrap">
++                <label>
++                  <input
++                    type="checkbox"
++                    checked={policy().recursive}
++                    onChange={(e) =>
++                      patch(i, { recursive: e.currentTarget.checked })
++                    }
++                  />{" "}
++                  {t("storages.cache.recursive")}
++                </label>
++                <label>
++                  <input
++                    type="checkbox"
++                    checked={policy().metadata}
++                    onChange={(e) =>
++                      patch(i, { metadata: e.currentTarget.checked })
++                    }
++                  />{" "}
++                  {t("storages.cache.metadata")}
++                </label>
++                <Show when={props.webFastListSupported}>
++                  <label title={t("storages.cache.web_fast_list_help")}>
++                    <input
++                      type="checkbox"
++                      checked={policy().web_fast_list ?? false}
++                      onChange={(e) =>
++                        patch(i, { web_fast_list: e.currentTarget.checked })
++                      }
++                    />{" "}
++                    {t("storages.cache.web_fast_list")}
++                  </label>
++                </Show>
++                <label>
++                  <input
++                    type="checkbox"
++                    checked={policy().content}
++                    onChange={(e) =>
++                      patch(i, { content: e.currentTarget.checked })
++                    }
++                  />{" "}
++                  {t("storages.cache.content")}
++                </label>
++                <Show when={policy().content}>
++                  <label>
++                    <input
++                      type="checkbox"
++                      checked={policy().cache_on_upload ?? false}
++                      onChange={(e) =>
++                        patch(i, { cache_on_upload: e.currentTarget.checked })
++                      }
++                    />{" "}
++                    {t("storages.cache.upload")}
++                  </label>
++                </Show>
++                <Button
++                  size="sm"
++                  variant="ghost"
++                  onClick={() =>
++                    update(policies().filter((_, index) => index !== i))
++                  }
++                >
++                  {t("storages.cache.remove_rule")}
++                </Button>
++              </HStack>
++              <Show
++                when={
++                  props.savedMount &&
++                  policy().content &&
++                  saved().some(
++                    (item) => item.path === policy().path && item.content,
++                  )
++                }
++              >
++                <ClearDirectoryContent
++                  mount={props.savedMount!}
++                  scope={policy().path}
++                />
++              </Show>
++              <Show
++                when={
++                  props.savedMount &&
++                  policy().metadata &&
++                  saved().some(
++                    (item) => item.path === policy().path && item.metadata,
++                  )
++                }
++              >
++                <PolicyStatus mount={props.savedMount!} scope={policy().path} />
++              </Show>
++            </VStack>
++          </Box>
++        )}
++      </Index>
++      <HStack gap="$2" flexWrap="wrap">
++        <Button
++          size="sm"
++          variant="outline"
++          onClick={() =>
++            update([
++              ...policies(),
++              { path: "", recursive: true, metadata: true, content: false },
++            ])
++          }
++        >
++          {t("storages.cache.add_rule")}
++        </Button>
++        <Show when={props.savedMount}>
++          <Button
++            size="sm"
++            variant="outline"
++            onClick={() => setShowPool(!showPool())}
++          >
++            {t("storages.cache.pool")}
++          </Button>
++        </Show>
++      </HStack>
++      <Show when={showPool() && props.savedMount} keyed>
++        {(mount) => <ContentPool mount={mount} />}
++      </Show>
++    </VStack>
++  )
++}
+diff --git a/src/types/storage.ts b/src/types/storage.ts
+index a9d5ce8..0de3e1b 100644
+--- a/src/types/storage.ts
++++ b/src/types/storage.ts
+@@ -41,6 +41,7 @@ export interface Storage {
+   webdav_policy: WebdavPolicy
+   disabled: boolean
+   seed_policy: "inherit" | "on" | "off"
++  persistent_cache_policies?: string
+   mount_details?: MountDetails
+ }
+ 
+diff --git a/src/utils/api.ts b/src/utils/api.ts
+index 9bff395..dff35d1 100644
+--- a/src/utils/api.ts
++++ b/src/utils/api.ts
+@@ -46,6 +46,7 @@ export const fsList = (
+   per_page = 0,
+   refresh = false,
+   cancelToken?: CancelToken,
++  webDirectory = false,
+ ): Promise<FsListResp> => {
+   return r.post(
+     "/fs/list",
+@@ -55,6 +56,7 @@ export const fsList = (
+       page,
+       per_page,
+       refresh,
++      ...(webDirectory && { web_directory: true }),
+     },
+     {
+       cancelToken: cancelToken,

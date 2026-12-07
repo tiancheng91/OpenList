@@ -11,11 +11,24 @@ import (
 )
 
 func link(ctx context.Context, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
+	return resolveLink(ctx, path, args, false)
+}
+
+// ProxyLink is for an already authorized native byte proxy.
+func ProxyLink(ctx context.Context, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
+	return resolveLink(ctx, path, args, true)
+}
+
+func resolveLink(ctx context.Context, path string, args model.LinkArgs, proxy bool) (*model.Link, model.Obj, error) {
 	storage, actualPath, err := op.GetStorageAndActualPath(path)
 	if err != nil {
 		return nil, nil, errors.WithMessage(err, "failed get storage")
 	}
-	l, obj, err := op.Link(ctx, storage, actualPath, args)
+	open := op.Link
+	if proxy {
+		open = op.ProxyLink
+	}
+	l, obj, err := open(ctx, storage, actualPath, args)
 	if err != nil {
 		return nil, nil, errors.WithMessage(err, "failed link")
 	}

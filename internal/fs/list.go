@@ -26,6 +26,7 @@ func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error)
 	if storage != nil {
 		_objs, err = op.List(ctx, storage, actualPath, model.ListArgs{
 			ReqPath:            path,
+			WebDirectory:       args.WebDirectory,
 			Refresh:            args.Refresh,
 			WithStorageDetails: args.WithStorageDetails,
 		})
@@ -33,7 +34,7 @@ func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error)
 			if !args.NoLog {
 				log.Errorf("fs/list: %+v", err)
 			}
-			if len(virtualFiles) == 0 {
+			if len(virtualFiles) == 0 || op.UsesDirectoryIndex(storage, actualPath) {
 				return nil, errors.WithMessage(err, "failed get objs")
 			}
 		}

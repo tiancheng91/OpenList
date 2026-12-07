@@ -4,6 +4,7 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"path"
 	"slices"
 	"sort"
@@ -163,6 +164,9 @@ func (b *s3Backend) walkPage(
 				continue
 			}
 			keepGoing, err := b.walkPage(ctx, bucket, objectPath, "", false, page)
+			if err == gofakes3.ErrNoSuchKey {
+				return false, errors.New("directory disappeared during S3 enumeration; retry listing")
+			}
 			if err != nil || !keepGoing {
 				return keepGoing, err
 			}

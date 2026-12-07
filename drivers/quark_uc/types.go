@@ -96,7 +96,7 @@ type SortResp struct {
 		Size  int    `json:"_size"`
 		Page  int    `json:"_page"`
 		Count int    `json:"_count"`
-		Total int    `json:"_total"`
+		Total *int   `json:"_total"`
 		Way   string `json:"way"`
 	} `json:"metadata"`
 }
@@ -241,13 +241,36 @@ type UpPreResp struct {
 
 type HashResp struct {
 	Resp
-	Data struct {
-		Finish     bool   `json:"finish"`
-		Fid        string `json:"fid"`
-		Thumbnail  string `json:"thumbnail"`
-		FormatType string `json:"format_type"`
-	} `json:"data"`
-	Metadata struct{} `json:"metadata"`
+	Data uploadResult `json:"data"`
+}
+
+type uploadResult struct {
+	File
+	Finish           bool   `json:"finish"`
+	Parent           string `json:"pdir_fid"`
+	ReportedSize     *int64 `json:"size"`
+	ReportedFile     *bool  `json:"file"`
+	ReportedCategory *int   `json:"category"`
+}
+
+func (r uploadResult) verified(parent string, file model.FileStreamer) *File {
+	if !r.Finish || r.Fid == "" || r.Parent != parent || r.FileName != file.GetName() ||
+		r.ReportedSize == nil || *r.ReportedSize != file.GetSize() ||
+		(r.ReportedFile != nil && !*r.ReportedFile) {
+		return nil
+	}
+	obj := r.File
+	obj.File, obj.Size = true, *r.ReportedSize
+	// The upload endpoint handles files only. An omitted media category
+	// remains unknown until listing or a FID lookup supplies it.
+	obj.Category = -1
+	if r.ReportedCategory != nil {
+		obj.Category = *r.ReportedCategory
+	}
+	if obj.UpdatedAt == 0 && !file.ModTime().IsZero() {
+		obj.UpdatedAt = file.ModTime().UnixMilli()
+	}
+	return &obj
 }
 
 type UpAuthResp struct {

@@ -21,9 +21,10 @@ import (
 
 type ListReq struct {
 	model.PageReq
-	Path     string `json:"path" form:"path"`
-	Password string `json:"password" form:"password"`
-	Refresh  bool   `json:"refresh"`
+	Path         string `json:"path" form:"path"`
+	Password     string `json:"password" form:"password"`
+	Refresh      bool   `json:"refresh"`
+	WebDirectory bool   `json:"web_directory" form:"web_directory"`
 }
 
 type DirReq struct {
@@ -100,6 +101,7 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 	}
 	objs, err := fs.List(c.Request.Context(), reqPath, &fs.ListArgs{
 		Refresh:            req.Refresh,
+		WebDirectory:       req.WebDirectory,
 		WithStorageDetails: !user.IsGuest() && !setting.GetBool(conf.HideStorageDetails),
 	})
 	if err != nil {

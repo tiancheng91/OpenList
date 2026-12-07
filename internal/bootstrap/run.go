@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/transcode"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server"
@@ -41,27 +42,29 @@ func Init() {
 }
 
 func Release() {
+	stopPersistentMetadataScheduler()
 	db.Close()
 }
 
 var (
-	running      bool
-	httpSrv      *http.Server
-	httpRunning  bool
-	httpsSrv     *http.Server
-	httpsRunning bool
-	unixSrv      *http.Server
-	unixRunning  bool
-	quicSrv      *http3.Server
-	quicRunning  bool
-	s3Srv        *http.Server
-	s3Running    bool
-	ftpDriver    *server.FtpMainDriver
-	ftpServer    *ftpserver.FtpServer
-	ftpRunning   bool
-	sftpDriver   *server.SftpDriver
-	sftpServer   *sftpd.SftpServer
-	sftpRunning  bool
+	persistentMetadataSchedulerCancel context.CancelFunc
+	running                           bool
+	httpSrv                           *http.Server
+	httpRunning                       bool
+	httpsSrv                          *http.Server
+	httpsRunning                      bool
+	unixSrv                           *http.Server
+	unixRunning                       bool
+	quicSrv                           *http3.Server
+	quicRunning                       bool
+	s3Srv                             *http.Server
+	s3Running                         bool
+	ftpDriver                         *server.FtpMainDriver
+	ftpServer                         *ftpserver.FtpServer
+	ftpRunning                        bool
+	sftpDriver                        *server.SftpDriver
+	sftpServer                        *sftpd.SftpServer
+	sftpRunning                       bool
 )
 
 // Called by OpenList-Mobile
@@ -92,6 +95,10 @@ func Start() {
 	}
 	InitOfflineDownloadTools()
 	LoadStorages()
+	stopPersistentMetadataScheduler()
+	cacheCtx, cancelCacheScheduler := context.WithCancel(context.Background())
+	persistentMetadataSchedulerCancel = cancelCacheScheduler
+	go op.RunPersistentMetadataScheduler(cacheCtx)
 	InitTaskManager()
 	// 初始化转码模块（总开关关时也会启动 manager，但本地 worker 仅在 enabled 时由 Manager.Start 内部按 run_mode 启动）
 	if transcode.IsEnabled() {
@@ -276,7 +283,15 @@ func Start() {
 	running = true
 }
 
+func stopPersistentMetadataScheduler() {
+	if persistentMetadataSchedulerCancel != nil {
+		persistentMetadataSchedulerCancel()
+		persistentMetadataSchedulerCancel = nil
+	}
+}
+
 func Shutdown(timeout time.Duration) {
+	stopPersistentMetadataScheduler()
 	utils.Log.Println("Shutdown server...")
 	fs.ArchiveContentUploadTaskManager.RemoveAll()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

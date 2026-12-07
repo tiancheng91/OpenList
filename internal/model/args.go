@@ -11,6 +11,7 @@ import (
 )
 
 type ListArgs struct {
+	WebDirectory       bool
 	ReqPath            string
 	S3ShowPlaceholder  bool
 	Refresh            bool
@@ -23,6 +24,8 @@ type LinkArgs struct {
 	Header   http.Header
 	Type     string
 	Redirect bool
+	// NativeRange indicates that the caller already reads the link via a range reader.
+	NativeRange bool
 }
 
 type Link struct {

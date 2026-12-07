@@ -60,7 +60,11 @@ func Proxy(c *gin.Context) {
 				return
 			}
 		}
-		link, file, err := fs.Link(c.Request.Context(), rawPath, model.LinkArgs{
+		open := fs.ProxyLink
+		if setting.GetBool(conf.ForwardDirectLinkParams) {
+			open = fs.Link
+		}
+		link, file, err := open(c.Request.Context(), rawPath, model.LinkArgs{
 			Header: c.Request.Header,
 			Type:   c.Query("type"),
 		})

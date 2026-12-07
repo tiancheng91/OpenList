@@ -14,8 +14,10 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	pc "github.com/OpenListTeam/OpenList/v4/internal/persistentcache"
 	"github.com/OpenListTeam/OpenList/v4/pkg/generic_sync"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -45,7 +47,11 @@ func GetStorageByMountPath(mountPath string) (driver.Driver, error) {
 // CreateStorage Save the storage to database so storage can get an id
 // then instantiate corresponding driver and save it in memory
 func CreateStorage(ctx context.Context, storage model.Storage) (uint, error) {
+	if _, err := pc.ParsePolicies(storage.PersistentCachePolicies); err != nil {
+		return 0, err
+	}
 	storage.Modified = time.Now()
+	storage.PersistentCacheRevision = uuid.NewString()
 	storage.MountPath = utils.FixAndCleanPath(storage.MountPath)
 	var err error
 	// check driver first
@@ -189,6 +195,12 @@ func EnableStorage(ctx context.Context, id uint) error {
 }
 
 func DisableStorage(ctx context.Context, id uint) error {
+	releaseCache, err := lockCacheStorageChange(id)
+	if err != nil {
+		return err
+	}
+	defer releaseCache()
+
 	storage, err := db.GetStorageById(id)
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage")
@@ -207,6 +219,7 @@ func DisableStorage(ctx context.Context, id uint) error {
 	}
 	// delete the storage in the memory
 	storage.Disabled = true
+	storage.PersistentCacheRevision = uuid.NewString()
 	storage.SetStatus(DISABLED)
 	err = db.UpdateStorage(storage)
 	if err != nil {
@@ -221,6 +234,14 @@ func DisableStorage(ctx context.Context, id uint) error {
 // get old storage first
 // drop the storage then reinitialize
 func UpdateStorage(ctx context.Context, storage model.Storage) error {
+	if _, err := pc.ParsePolicies(storage.PersistentCachePolicies); err != nil {
+		return err
+	}
+	releaseCache, err := lockCacheStorageChange(storage.ID)
+	if err != nil {
+		return err
+	}
+	defer releaseCache()
 	oldStorage, err := db.GetStorageById(storage.ID)
 	if err != nil {
 		return errors.WithMessage(err, "failed get old storage")
@@ -228,9 +249,40 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	if oldStorage.Driver != storage.Driver {
 		return errors.Errorf("driver cannot be changed")
 	}
+	storage.PersistentCacheRevision = uuid.NewString()
+	return persistStorageUpdate(ctx, storage, oldStorage)
+}
+
+func UpdateCachePolicies(ctx context.Context, id uint, revision, policies string) (string, error) {
+	if _, err := pc.ParsePolicies(policies); err != nil {
+		return "", err
+	}
+	release, err := lockCacheStorageChange(id)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	old, err := db.GetStorageById(id)
+	if err != nil {
+		return "", err
+	}
+	if old.PersistentCacheRevision != revision {
+		return "", errors.New("storage changed; reload before saving")
+	}
+	if old.PersistentCachePolicies == policies {
+		return revision, nil
+	}
+	next := *old
+	next.PersistentCachePolicies = policies
+	next.PersistentCacheRevision = uuid.NewString()
+	return next.PersistentCacheRevision, persistStorageUpdate(ctx, next, old)
+}
+
+func persistStorageUpdate(ctx context.Context, storage model.Storage, oldStorage *model.Storage) error {
 	storage.Modified = time.Now()
+
 	storage.MountPath = utils.FixAndCleanPath(storage.MountPath)
-	err = db.UpdateStorage(&storage)
+	err := db.UpdateStorage(&storage)
 	if err != nil {
 		return errors.WithMessage(err, "failed update storage in database")
 	}
@@ -254,6 +306,13 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 		return errors.Wrapf(err, "failed drop storage")
 	}
 
+	if oldStorage.PersistentCachePolicies != "" || storage.PersistentCachePolicies != "" {
+		constructor, err := GetDriver(storage.Driver)
+		if err != nil {
+			return err
+		}
+		storageDriver = constructor()
+	}
 	err = initStorage(ctx, storage, storageDriver)
 	go callStorageHooks("update", storageDriver)
 	log.Debugf("storage %+v is update", storageDriver)
@@ -261,6 +320,12 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 }
 
 func DeleteStorageById(ctx context.Context, id uint) error {
+	releaseCache, err := lockCacheStorageChange(id)
+	if err != nil {
+		return err
+	}
+	defer releaseCache()
+
 	storage, err := db.GetStorageById(id)
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage")
@@ -316,7 +381,7 @@ func updateStorageWithRetry(storage *model.Storage) error {
 	var err error
 	delay := storageSaveBaseDelay
 	for attempt := 0; attempt < storageSaveAttempts; attempt++ {
-		if err = db.UpdateStorage(storage); err == nil {
+		if err = db.SaveDriverStorage(storage); err == nil {
 			return nil
 		}
 		if !isTransientDBError(err) {

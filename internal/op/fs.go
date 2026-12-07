@@ -12,10 +12,12 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	pc "github.com/OpenListTeam/OpenList/v4/internal/persistentcache"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/time/rate"
@@ -29,11 +31,34 @@ func List(ctx context.Context, storage driver.Driver, path string, args model.Li
 }
 
 func list(ctx context.Context, storage driver.Driver, path string, args model.ListArgs, resultValidator func([]model.Obj) error) ([]model.Obj, error) {
+	if exactUploadLookup(ctx, storage) {
+		return nil, errors.New("directory listing disabled during exact upload lookup")
+	}
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
 	path = utils.FixAndCleanPath(path)
 	log.Debugf("op.List %s", path)
+	if !args.S3ShowPlaceholder && !IsMetadataRebuild(ctx) && ctx.Value(freshMetadataKey{}) == nil {
+		if files, handled, err := indexedDirectoryList(ctx, storage, path, args); handled {
+			if err == nil {
+				if storage.Config().LocalSort {
+					model.SortFiles(files, storage.GetStorage().OrderBy, storage.GetStorage().OrderDirection)
+				}
+				model.ExtractFolder(files, storage.GetStorage().ExtractFolder)
+				if resultValidator != nil {
+					err = resultValidator(files)
+				}
+			}
+			return files, err
+		}
+	}
+	if args.WebDirectory && resultValidator == nil && webFastListEnabled(storage, path) {
+		if !args.Refresh {
+			return webFastList(ctx, storage, path)
+		}
+		invalidateWebLists(storage)()
+	}
 	key := Key(storage, path)
 	if !args.Refresh {
 		if dirCache, exists := Cache.dirCache.Get(key); exists {
@@ -49,25 +74,59 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 	}
 
+	m := metadataFor(storage)
+	if m != nil && !m.intersects(path) {
+		m = nil
+	}
 	flightKey := key
+	if args.Refresh && m != nil {
+		flightKey += ":persistent-refresh"
+	}
 	if base, ok := ctx.Value(conf.ThumbnailBaseURLKey).(*url.URL); ok && storage.Config().NoCache {
 		flightKey += ":" + strconv.Quote(base.String())
 	}
 	objs, err, _ := listG.Do(flightKey, func() ([]model.Obj, error) {
-		dir, err := GetUnwrap(ctx, storage, path)
+		readCtx := ctx
+		var epoch uint64
+		var stable bool
+		if m != nil {
+			epoch, stable = m.readEpoch(path, true)
+			if args.Refresh {
+				readCtx = context.WithValue(ctx, freshMetadataKey{}, m.state)
+			}
+		}
+		dir, err := GetUnwrap(readCtx, storage, path)
 		if err != nil {
+			if m != nil && args.Refresh && stable {
+				m.markRefreshFailed(ctx, path, epoch)
+			}
 			return nil, errors.WithMessage(err, "failed get dir")
 		}
 		log.Debugf("list dir: %+v", dir)
 		if !dir.IsDir() {
 			return nil, errors.WithStack(errs.NotFolder)
 		}
-		files, err := storage.List(ctx, dir, args)
+		var files []model.Obj
+		if _, paged := storage.(driver.PaginatedLister); m != nil && args.Refresh && paged {
+			err = m.readPages(ctx, dir, func(page []model.Obj) (bool, error) {
+				files = append(files, page...)
+				return false, nil
+			})
+		} else {
+			files, err = storage.List(ctx, dir, args)
+			if err == nil {
+				wrapObjsName(storage, files)
+			}
+		}
 		if err != nil {
+			if m != nil && args.Refresh && stable {
+				m.markRefreshFailed(ctx, path, epoch)
+			}
 			return nil, errors.Wrapf(err, "failed to list objs")
 		}
-		// warp obj name
-		wrapObjsName(storage, files)
+		if m != nil && stable {
+			m.recordList(ctx, path, dir, files, args.Refresh, epoch)
+		}
 		// sort objs
 		if storage.Config().LocalSort {
 			model.SortFiles(files, storage.GetStorage().OrderBy, storage.GetStorage().OrderDirection)
@@ -167,6 +226,19 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 		return nil, errors.New("please implement GetRooter or IRootPath or IRootId interface")
 	}
 
+	if m := metadataFor(storage); m != nil {
+		if ctx.Value(freshMetadataKey{}) == m.state {
+			return m.remoteGet(ctx, path)
+		}
+		if policy, ok := pc.Resolve(m.policies, path); ok && m.codec != nil {
+			return m.get(ctx, path, policy, false)
+		}
+	}
+
+	if exactUploadLookup(ctx, storage) {
+		return getUploadObject(ctx, storage, path)
+	}
+
 	// try get from cache first
 	dir, name := stdpath.Split(path)
 	dirCache, dirCacheExists := Cache.dirCache.Get(Key(storage, dir))
@@ -236,6 +308,13 @@ var linkG = singleflight.Group[*objWithLink]{}
 func Link(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	}
+
+	if m := metadataFor(storage); m != nil {
+		p := utils.FixAndCleanPath(path)
+		if policy, ok := pc.Resolve(m.policies, p); ok && p != "/" && m.codec != nil {
+			return m.link(ctx, p, policy, args)
+		}
 	}
 
 	mode := storage.Config().LinkCacheMode
@@ -317,6 +396,12 @@ func Other(ctx context.Context, storage driver.Driver, args model.FsOtherArgs) (
 var mkdirG singleflight.Group[any]
 
 func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, path)
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -350,6 +435,11 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 			return nil, errors.WithStack(errs.PermissionDenied)
 		}
 
+		finishMutation, cacheErr := invalidateForWrite(ctx, storage, path)
+		if cacheErr != nil {
+			return nil, cacheErr
+		}
+		defer finishMutation()
 		var newObj model.Obj
 		switch s := storage.(type) {
 		case driver.MkdirResult:
@@ -359,6 +449,10 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 		default:
 			return nil, errs.NotImplement
 		}
+		if err == nil {
+			cacheWriteResult(ctx, storage, path, newObj)
+		}
+
 		if err != nil && !errs.IsObjectAlreadyExists(err) {
 			return nil, errors.WithStack(err)
 		}
@@ -384,10 +478,16 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 }
 
 func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string) error {
+	srcPath = utils.FixAndCleanPath(srcPath)
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, srcPath, stdpath.Join(dstDirPath, stdpath.Base(srcPath)))
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
-	srcPath = utils.FixAndCleanPath(srcPath)
 	if utils.PathEqual(srcPath, "/") {
 		return errors.New("move root folder is not allowed")
 	}
@@ -412,6 +512,11 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(errs.PermissionDenied)
 	}
 
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcPath, stdpath.Join(dstDirPath, srcRawObj.GetName()))
+	if cacheErr != nil {
+		return cacheErr
+	}
+	defer finishMutation()
 	var newObj model.Obj
 	switch s := storage.(type) {
 	case driver.MoveResult:
@@ -421,6 +526,13 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 	default:
 		err = errs.NotImplement
 	}
+	if err == nil {
+		if newObj != nil {
+			confirmListRemoval(ctx, storage, srcPath)
+		}
+		cacheWriteResult(ctx, storage, stdpath.Join(dstDirPath, srcRawObj.GetName()), newObj)
+	}
+
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -460,10 +572,16 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
+	srcPath = utils.FixAndCleanPath(srcPath)
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, srcPath, stdpath.Join(stdpath.Dir(srcPath), dstName))
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
-	srcPath = utils.FixAndCleanPath(srcPath)
 	if utils.PathEqual(srcPath, "/") {
 		return errors.New("rename root folder is not allowed")
 	}
@@ -477,6 +595,11 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	oldName := srcRawObj.GetName()
 	srcObj := model.UnwrapObjName(srcRawObj)
 
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcPath, stdpath.Join(stdpath.Dir(srcPath), dstName))
+	if cacheErr != nil {
+		return cacheErr
+	}
+	defer finishMutation()
 	var newObj model.Obj
 	switch s := storage.(type) {
 	case driver.RenameResult:
@@ -486,6 +609,13 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	default:
 		return errs.NotImplement
 	}
+	if err == nil {
+		if newObj != nil {
+			confirmListRemoval(ctx, storage, srcPath)
+		}
+		cacheWriteResult(ctx, storage, stdpath.Join(stdpath.Dir(srcPath), dstName), newObj)
+	}
+
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -522,10 +652,16 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 
 // Copy Just copy file[s] in a storage
 func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string) error {
+	srcPath = utils.FixAndCleanPath(srcPath)
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, srcPath, stdpath.Join(dstDirPath, stdpath.Base(srcPath)))
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
-	srcPath = utils.FixAndCleanPath(srcPath)
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	if dstDirPath == stdpath.Dir(srcPath) {
 		return errors.WithStack(errs.NotImplement)
@@ -546,6 +682,11 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(errs.PermissionDenied)
 	}
 
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, stdpath.Join(dstDirPath, srcRawObj.GetName()))
+	if cacheErr != nil {
+		return cacheErr
+	}
+	defer finishMutation()
 	var newObj model.Obj
 	switch s := storage.(type) {
 	case driver.CopyResult:
@@ -555,6 +696,10 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 	default:
 		err = errs.NotImplement
 	}
+	if err == nil {
+		cacheWriteResult(ctx, storage, stdpath.Join(dstDirPath, srcRawObj.GetName()), newObj)
+	}
+
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -586,6 +731,12 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Remove(ctx context.Context, storage driver.Driver, path string) error {
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, path)
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -602,6 +753,9 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 		}
 		return errors.WithMessage(err, "failed to get object")
 	}
+	if exactUploadLookup(ctx, storage) && rawObj.IsDir() {
+		return errs.NotFile
+	}
 	if model.ObjHasMask(rawObj, model.NoRemove) {
 		return errors.WithStack(errs.PermissionDenied)
 	}
@@ -609,8 +763,14 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 
 	switch s := storage.(type) {
 	case driver.Remove:
+		finishMutation, cacheErr := invalidateForWrite(ctx, storage, path)
+		if cacheErr != nil {
+			return cacheErr
+		}
+		defer finishMutation()
 		err = s.Remove(ctx, model.UnwrapObjName(rawObj))
 		if err == nil {
+			confirmListRemoval(ctx, storage, path)
 			Cache.removeDirectoryObject(storage, dirPath, rawObj)
 		}
 	default:
@@ -625,6 +785,9 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			log.Errorf("failed to close file streamer, %v", err)
 		}
 	}()
+	started := time.Now()
+	traceUpload := exactUploadLookup(ctx, storage)
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -639,22 +802,23 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
 	tempName := file.GetName() + ".openlist_to_delete"
 	tempPath := stdpath.Join(dstDirPath, tempName)
-	fi, err := GetUnwrap(ctx, storage, dstPath)
-	if err == nil {
-		if fi.GetSize() == 0 {
-			err = Remove(ctx, storage, dstPath)
-			if err != nil {
-				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
-			}
-		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
-			// try to rename old obj
-			err = Rename(ctx, storage, dstPath, tempName)
-			if err != nil {
-				return err
-			}
-		} else {
-			file.SetExist(fi)
-		}
+	if traceUpload && storage.Config().NoOverwriteUpload {
+		tempName = ".openlist-" + uuid.NewString() + ".tmp"
+		tempPath = stdpath.Join(dstDirPath, tempName)
+	}
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, dstPath, tempPath)
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+	locked := time.Now()
+	if traceUpload {
+		log.Debugf("S3 upload acquired write lock after %s", locked.Sub(started))
+	}
+
+	fi, err := getPutDestination(ctx, storage, dstPath)
+	if err != nil && traceUpload && !errs.IsObjectNotFound(err) {
+		return errors.WithMessage(err, "verify upload destination")
 	}
 	err = MakeDir(ctx, storage, dstDirPath)
 	if err != nil && !errs.IsObjectAlreadyExists(err) {
@@ -676,18 +840,98 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	// 如果小于0，则通过缓存获取完整大小，可能发生于流式上传
 	if file.GetSize() < 0 {
 		log.Warnf("file size < 0, try to get full size from cache")
-		file.CacheFullAndWriter(nil, nil)
+		if _, e := file.CacheFullAndWriter(nil, nil); e != nil {
+			return e
+		}
 	}
 
+	uploadCommitted := false
+	renamed := false
+	if fi != nil {
+		if traceUpload && fi.IsDir() {
+			return errs.NotFile
+		}
+		if fi.GetSize() == 0 && !(traceUpload && storage.Config().NoOverwriteUpload) {
+			err = Remove(ctx, storage, dstPath)
+			if err != nil {
+				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
+			}
+		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
+			err = Rename(ctx, storage, dstPath, tempName)
+			if err != nil {
+				return err
+			}
+			renamed = true
+		} else {
+			file.SetExist(fi)
+		}
+	}
+	if renamed && traceUpload {
+		// Leave the old bytes under their unique name if the remote outcome is ambiguous.
+		defer func() {
+			if err == nil && !uploadCommitted {
+				return
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			var old model.Obj
+			var e error
+			if err == nil {
+				old, e = GetUnwrap(cleanup, storage, tempPath)
+			} else {
+				old, e = getUploadObject(cleanup, storage, tempPath)
+			}
+			if e != nil || old.GetID() != fi.GetID() {
+				return
+			}
+			if err == nil {
+				if e = Remove(cleanup, storage, tempPath); e != nil {
+					log.WithError(e).Warn("clean prior upload version")
+				}
+				return
+			}
+			if _, e = getUploadObject(cleanup, storage, dstPath); errs.IsObjectNotFound(e) {
+				if e = Rename(cleanup, storage, tempPath, file.GetName()); e != nil {
+					log.WithError(e).Warn("restore prior upload version")
+				}
+			}
+		}()
+	}
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, dstPath)
+	if cacheErr != nil {
+		return cacheErr
+	}
 	var newObj model.Obj
+	remoteStart := time.Now()
+	if traceUpload {
+		log.Debugf("S3 upload destination preparation took %s", remoteStart.Sub(locked))
+	}
 	switch s := storage.(type) {
 	case driver.PutResult:
 		newObj, err = s.Put(ctx, parentDir, file, up)
 	case driver.Put:
 		err = s.Put(ctx, parentDir, file, up)
 	default:
+		finishMutation()
 		return errs.NotImplement
 	}
+	if traceUpload {
+		log.Debugf("S3 upload driver write took %s", time.Since(remoteStart))
+	}
+	if err == nil {
+		if traceUpload && newObj == nil {
+			resolved, e := getUploadObject(ctx, storage, dstPath)
+			if e == nil && !resolved.IsDir() && resolved.GetSize() == file.GetSize() && (!renamed || resolved.GetID() != fi.GetID()) {
+				newObj = model.UnwrapObjName(resolved)
+			} else {
+				log.Debug("upload result unavailable; metadata remains invalidated")
+			}
+		}
+		uploadCommitted = newObj != nil && (!renamed || newObj.GetID() != fi.GetID())
+		cacheWriteResult(ctx, storage, dstPath, newObj)
+		cacheUploadResult(ctx, storage, dstPath, newObj, file)
+	}
+
 	if err == nil {
 		Cache.linkCache.DeleteKey(Key(storage, dstPath))
 		if !storage.Config().NoCache {
@@ -710,8 +954,9 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
 		}
 	}
+	finishMutation()
 	log.Debugf("put file [%s] done", file.GetName())
-	if storage.Config().NoOverwriteUpload && fi != nil && fi.GetSize() > 0 {
+	if renamed && !traceUpload {
 		if err != nil {
 			// upload failed, recover old obj
 			err := Rename(ctx, storage, tempPath, file.GetName())
@@ -727,6 +972,12 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 }
 
 func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url string) error {
+	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, stdpath.Join(dstDirPath, dstName))
+	if writeErr != nil {
+		return writeErr
+	}
+	defer releaseWrite()
+
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -747,6 +998,11 @@ func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url
 	if model.ObjHasMask(dstDir, model.NoWrite) {
 		return errors.WithStack(errs.PermissionDenied)
 	}
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, dstPath)
+	if cacheErr != nil {
+		return cacheErr
+	}
+	defer finishMutation()
 	var newObj model.Obj
 	switch s := storage.(type) {
 	case driver.PutURLResult:
@@ -756,6 +1012,10 @@ func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url
 	default:
 		return errors.WithStack(errs.NotImplement)
 	}
+	if err == nil {
+		cacheWriteResult(ctx, storage, dstPath, newObj)
+	}
+
 	if err == nil {
 		Cache.linkCache.DeleteKey(Key(storage, dstPath))
 		if !storage.Config().NoCache {

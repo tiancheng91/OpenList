@@ -352,7 +352,7 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 		}
 	}
 
-	link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{Header: r.Header})
+	link, _, err := fs.ProxyLink(ctx, reqPath, model.LinkArgs{Header: r.Header})
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}

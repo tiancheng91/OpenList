@@ -1,0 +1,171 @@
+package persistentcache
+
+import (
+	"context"
+	"database/sql"
+	"path"
+	"strings"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+)
+
+// An empty name marks an enumerated directory (including an empty one). kind=-1
+// marks a mutation whose outcome is not yet known. Neither is an S3 object.
+const stagingLists = "@s3-staging"
+const listingInsert = "INSERT OR REPLACE INTO s3_members(namespace,scope,dir,name,kind,size,mtime,mask,position) VALUES(?,?,?,?,?,?,?,?,?)"
+
+func (s *Store) StageListing(ctx context.Context, scope, dir string, objects []model.Obj) error {
+	return s.writeListing(ctx, stagingLists, scope, dir, objects, nil, false)
+}
+
+// Retain old point lookups under children the scan could not see. Newly
+// observed child directories are scanned separately and supersede their subtree.
+func (s *Store) StagePartialDirectory(ctx context.Context, ns, scope, dir string) error {
+	prefix := strings.TrimSuffix(dir, "/") + "/"
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM s3_members WHERE namespace=? AND scope=? AND dir=?`, stagingLists, scope, dir); err != nil {
+		return err
+	}
+	// Materialize the observed children before inserting any retained rows.
+	_, err = tx.ExecContext(ctx, `WITH observed(path) AS MATERIALIZED (
+ SELECT path FROM staging WHERE scope=?2 AND substr(path,1,length(?3))=?3 AND instr(substr(path,length(?3)+1),'/')=0)
+ INSERT OR IGNORE INTO staging(path,scope,version,data)
+ SELECT path,scope,version,data FROM objects WHERE namespace=?1 AND scope=?2
+ AND path>=?3 AND path<?4 AND substr(path,1,length(?3)+instr(substr(path,length(?3)+1)||'/','/')-1) NOT IN (SELECT path FROM observed)`, ns, scope, prefix, strings.TrimSuffix(prefix, "/")+"0")
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReplaceListing(ctx context.Context, ns, scope, dir string, objects []model.Obj, rows []Row) error {
+	return s.writeListing(ctx, ns, scope, dir, objects, rows, true)
+}
+func (s *Store) writeListing(ctx context.Context, ns, scope, dir string, objects []model.Obj, rows []Row, replace bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if replace {
+		if err := putRows(ctx, tx, ns, rows); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM s3_members WHERE namespace=? AND dir=?", ns, dir); err != nil {
+			return err
+		}
+	}
+	stmt, err := tx.PrepareContext(ctx, listingInsert)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	if _, err = stmt.ExecContext(ctx, ns, scope, dir, "", 0, 0, 0, 0, 0); err != nil {
+		return err
+	}
+	var position int
+	if !replace {
+		if err := tx.QueryRowContext(ctx, "SELECT max(position) FROM s3_members WHERE namespace=? AND dir=?", ns, dir).Scan(&position); err != nil {
+			return err
+		}
+	}
+	for _, o := range objects {
+		position++
+		if _, err = stmt.ExecContext(ctx, ns, scope, dir, o.GetName(), o.IsDir(), o.GetSize(), o.ModTime().UnixMilli(), model.GetObjMask(o), position); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReadListing(ctx context.Context, ns, scope, dir string, decode func(int, []byte) (model.Obj, error)) ([]model.Obj, bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.name,m.kind,m.size,m.mask,o.version,o.data
+        FROM s3_members m LEFT JOIN objects o ON o.namespace=m.namespace AND o.scope=m.scope AND o.path=rtrim(m.dir,'/')||'/'||m.name
+        WHERE m.namespace=? AND m.scope=? AND m.dir=? ORDER BY m.position,m.name`, ns, scope, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var result []model.Obj
+	complete := false
+	for rows.Next() {
+		var o model.Object
+		var kind int
+		var version sql.NullInt64
+		var data []byte
+		if err := rows.Scan(&o.Name, &kind, &o.Size, &o.Mask, &version, &data); err != nil {
+			return nil, false, err
+		}
+		if kind < 0 {
+			return nil, false, nil
+		}
+		if o.Name == "" {
+			complete = true
+			continue
+		}
+		if !version.Valid {
+			return nil, false, nil
+		}
+		obj, err := decode(int(version.Int64), data)
+		if err != nil || obj == nil || obj.GetName() != o.Name || obj.IsDir() != (kind == 1) || obj.GetSize() != o.Size || model.GetObjMask(obj) != o.Mask {
+			return nil, false, nil
+		}
+		result = append(result, obj)
+	}
+	return result, complete, rows.Err()
+}
+
+// MissingUploadTarget checks a published directory and one exact name in a
+// single snapshot. Every member, including a pending mutation, blocks a skip.
+func (s *Store) MissingUploadTarget(ctx context.Context, ns, scope, p string) (bool, error) {
+	var absent bool
+	err := s.db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM s3_members WHERE namespace=?1 AND scope=?2 AND dir=?3 AND name='' AND kind=0)
+		AND NOT EXISTS(SELECT 1 FROM s3_members WHERE namespace=?1 AND dir=?3 AND name=?4)
+		AND NOT EXISTS(SELECT 1 FROM objects WHERE namespace=?1 AND path=?5)`,
+		ns, scope, path.Dir(p), path.Base(p), p).Scan(&absent)
+	return absent, err
+}
+
+func invalidateListing(ctx context.Context, tx *sql.Tx, ns, p string) error {
+	parent, name := path.Dir(p), path.Base(p)
+	if p != "/" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO s3_members SELECT namespace,scope,dir,?,-1,0,0,0,(SELECT max(position)+1 FROM s3_members WHERE namespace=? AND dir=?) FROM s3_members WHERE namespace=? AND dir=? AND name='' ON CONFLICT(namespace,dir,name) DO UPDATE SET kind=-1`, name, ns, parent, ns, parent); err != nil {
+			return err
+		}
+	}
+	prefix := strings.TrimSuffix(p, "/") + "/"
+	_, err := tx.ExecContext(ctx, "DELETE FROM s3_members WHERE namespace=? AND (dir=? OR (dir>=? AND dir<?))", ns, p, prefix, strings.TrimSuffix(prefix, "/")+"0")
+	return err
+}
+
+// PutVerified publishes the object and resolves its pending directory entry
+// together, whether confirmation came from the mutation or a later remote read.
+func (s *Store) PutVerified(ctx context.Context, ns string, row Row, o model.Obj) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := putRows(ctx, tx, ns, []Row{row}); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE s3_members SET kind=?,size=?,mtime=?,mask=?
+		WHERE namespace=? AND scope=? AND dir=? AND name=? AND kind=-1`, o.IsDir(), o.GetSize(), o.ModTime().UnixMilli(), model.GetObjMask(o), ns, row.Scope, path.Dir(row.Path), path.Base(row.Path))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (s *Store) ConfirmRemoved(ctx context.Context, ns, p string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM s3_members WHERE namespace=? AND dir=? AND name=? AND kind=-1", ns, path.Dir(p), path.Base(p))
+	return err
+}
+func (s *Store) ForgetListing(ctx context.Context, ns, dir string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM s3_members WHERE namespace=? AND dir=?", ns, dir)
+	return err
+}

@@ -3,9 +3,13 @@ package quark
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -21,8 +25,9 @@ import (
 type QuarkOrUC struct {
 	model.Storage
 	Addition
-	config driver.Config
-	conf   Conf
+	config   driver.Config
+	conf     Conf
+	cookieMu sync.Mutex
 }
 
 func (d *QuarkOrUC) Config() driver.Config {
@@ -52,41 +57,92 @@ func (d *QuarkOrUC) Drop(ctx context.Context) error {
 }
 
 func (d *QuarkOrUC) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	files, err := d.GetFiles(dir.GetID())
-	if err != nil {
+	var files []model.Obj
+	for cursor := ""; ; {
+		page, next, err := d.listPage(ctx, dir, cursor, false, 100)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, page...)
+		if next == "" {
+			return files, nil
+		}
+		cursor = next
+	}
+}
+
+func (d *QuarkOrUC) EncodePersistentObject(obj model.Obj) (int, []byte, error) {
+	file, ok := obj.(*File)
+	if !ok || file.Fid == "" {
+		return 0, nil, errors.New("expected a Quark/UC file with a FID")
+	}
+	data, err := json.Marshal(file)
+	return 1, data, err
+}
+
+func (d *QuarkOrUC) DecodePersistentObject(version int, data []byte) (model.Obj, error) {
+	var file File
+	if version != 1 {
+		return nil, errors.New("unsupported Quark/UC object codec version")
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, err
 	}
-
-	return files, nil
+	if file.Fid == "" {
+		return nil, errors.New("missing Quark/UC FID")
+	}
+	return &file, nil
 }
 
 func (d *QuarkOrUC) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
 	f := file.(*File)
 
 	if d.UseTransCodingAddress && d.config.Name == "Quark" && f.Category == 1 && f.Size > 0 {
-		return d.getTranscodingLink(file)
+		return d.getTranscodingLink(ctx, file)
 	}
 
-	return d.getDownloadLink(file)
+	return d.getDownloadLink(ctx, file)
 }
 
-func (d *QuarkOrUC) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) error {
+func (d *QuarkOrUC) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {
 	data := base.Json{
 		"dir_init_lock": false,
 		"dir_path":      "",
 		"file_name":     dirName,
 		"pdir_fid":      parentDir.GetID(),
 	}
-	_, err := d.request("/file", http.MethodPost, func(req *resty.Request) {
-		req.SetBody(data)
-	}, nil)
+	var response Resp
+	body, err := d.requestContext(ctx, "/file", http.MethodPost, func(req *resty.Request) { req.SetBody(data) }, &response)
+	if err == nil && (response.Status >= 400 || response.Code != 0) {
+		if response.Message == "file is doloading[同名冲突]" {
+			return nil, errs.ObjectAlreadyExists
+		}
+		return nil, quarkCacheError(fmt.Sprintf("Quark/UC create directory returned API status %d, code %d", response.Status, response.Code))
+	}
 	if err == nil || err.Error() == "file is doloading[同名冲突]" {
 		time.Sleep(time.Second)
 	}
 	if err != nil && err.Error() == "file is doloading[同名冲突]" {
-		return errs.ObjectAlreadyExists
+		return nil, errs.ObjectAlreadyExists
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	// Only use metadata from the mkdir operation itself. The legacy
+	// success decision survives missing or differently shaped metadata.
+	var detail struct {
+		Data struct {
+			File
+			Parent string `json:"pdir_fid"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &detail) == nil {
+		f := detail.Data
+		if f.Fid != "" && f.Parent == parentDir.GetID() && f.FileName == dirName && !f.File.File {
+			return &f.File, nil
+		}
+	}
+	return nil, nil
 }
 
 func (d *QuarkOrUC) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
@@ -102,15 +158,44 @@ func (d *QuarkOrUC) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	return err
 }
 
-func (d *QuarkOrUC) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
+// Mutation endpoints may return application errors with HTTP 200.
+func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json) error {
+	var result struct {
+		Data struct {
+			Finish *bool  `json:"finish"`
+			TaskID string `json:"task_id"`
+		} `json:"data"`
+		Code   *int `json:"code"`
+		Status int  `json:"status"`
+	}
+	_, err := d.requestContext(ctx, endpoint, http.MethodPost, func(req *resty.Request) { req.SetBody(data) }, &result)
+	if err != nil {
+		return err
+	}
+	if !successfulEnvelope(result.Status, result.Code) {
+		return errors.New("Quark/UC mutation was not confirmed")
+	}
+	if result.Data.Finish != nil && !*result.Data.Finish || result.Data.TaskID != "" && result.Data.Finish == nil {
+		return errors.New("Quark/UC mutation completion is pending; retry the operation")
+	}
+	return nil
+}
+
+func (d *QuarkOrUC) Rename(ctx context.Context, srcObj model.Obj, newName string) (model.Obj, error) {
 	data := base.Json{
 		"fid":       srcObj.GetID(),
 		"file_name": newName,
 	}
-	_, err := d.request("/file/rename", http.MethodPost, func(req *resty.Request) {
-		req.SetBody(data)
-	}, nil)
-	return err
+	if err := d.mutate(ctx, "/file/rename", data); err != nil {
+		return nil, err
+	}
+	// This operation renames the given FID in place.
+	if f, ok := srcObj.(*File); ok {
+		renamed := *f
+		renamed.FileName = newName
+		return &renamed, nil
+	}
+	return nil, nil
 }
 
 func (d *QuarkOrUC) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
@@ -123,13 +208,10 @@ func (d *QuarkOrUC) Remove(ctx context.Context, obj model.Obj) error {
 		"exclude_fids": []string{},
 		"filelist":     []string{obj.GetID()},
 	}
-	_, err := d.request("/file/delete", http.MethodPost, func(req *resty.Request) {
-		req.SetBody(data)
-	}, nil)
-	return err
+	return d.mutate(ctx, "/file/delete", data)
 }
 
-func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
+func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) (model.Obj, error) {
 	md5Str, sha1Str := stream.GetHash().GetHash(utils.MD5), stream.GetHash().GetHash(utils.SHA1)
 	var (
 		md5  hash.Hash
@@ -148,7 +230,7 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 	if len(writers) > 0 {
 		_, err := stream.CacheFullAndWriter(&up, io.MultiWriter(writers...))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if md5 != nil {
 			md5Str = hex.EncodeToString(md5.Sum(nil))
@@ -158,23 +240,23 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 		}
 	}
 	// pre
-	pre, err := d.upPre(stream, dstDir.GetID())
+	pre, err := d.upPre(ctx, stream, dstDir.GetID())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// hash
-	finish, err := d.upHash(md5Str, sha1Str, pre.Data.TaskId)
+	completed, err := d.upHash(ctx, md5Str, sha1Str, pre.Data.TaskId)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if finish {
+	if completed.Data.Finish {
 		up(100)
-		return nil
+		return d.uploadedObject(ctx, completed.Data, dstDir.GetID(), stream)
 	}
 	// part up
 	ss, err := streamPkg.NewStreamSectionReader(stream, pre.Metadata.PartSize, &up)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	total := stream.GetSize()
 	partSize := int64(pre.Metadata.PartSize)
@@ -182,13 +264,13 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 	md5s := make([]string, 0, uploadNums)
 	for partIndex := range uploadNums {
 		if utils.IsCanceled(ctx) {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		offset := int64(partIndex) * partSize
 		size := min(partSize, total-offset)
 		rd, err := ss.GetSectionReader(offset, size)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = retry.Do(func() error {
 			rd.Seek(0, io.SeekStart)
@@ -209,17 +291,21 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 			retry.Delay(time.Second))
 		ss.FreeSectionReader(rd)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		up(95 * float64(offset+size) / float64(total))
 	}
 	up(97)
-	err = d.upCommit(pre, md5s)
+	err = d.upCommit(ctx, pre, md5s)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer up(100)
-	return d.upFinish(pre)
+	completed, err = d.upFinish(ctx, pre)
+	if err != nil {
+		return nil, err
+	}
+	return d.uploadedObject(ctx, completed.Data, dstDir.GetID(), stream)
 }
 
 func (d *QuarkOrUC) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
@@ -236,3 +322,9 @@ func (d *QuarkOrUC) GetDetails(ctx context.Context) (*model.StorageDetails, erro
 }
 
 var _ driver.Driver = (*QuarkOrUC)(nil)
+
+func (d *QuarkOrUC) CacheRawContent(obj model.Obj, args model.LinkArgs) bool {
+	file, ok := obj.(*File)
+	return ok && args.Type == "" && !args.Redirect &&
+		!(d.UseTransCodingAddress && d.config.Name == "Quark" && file.Category == 1)
+}

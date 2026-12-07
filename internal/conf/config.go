@@ -131,6 +131,7 @@ type Config struct {
 	MaxConnections        int         `json:"max_connections" env:"MAX_CONNECTIONS"`
 	MaxConcurrency        int         `json:"max_concurrency" env:"MAX_CONCURRENCY"`
 	TlsInsecureSkipVerify bool        `json:"tls_insecure_skip_verify" env:"TLS_INSECURE_SKIP_VERIFY"`
+	ContentCacheMaxBytes  int64       `json:"content_cache_max_bytes" env:"CONTENT_CACHE_MAX_BYTES"`
 	Tasks                 TasksConfig `json:"tasks" envPrefix:"TASKS_"`
 	Cors                  Cors        `json:"cors" envPrefix:"CORS_"`
 	S3                    S3          `json:"s3" envPrefix:"S3_"`
@@ -189,6 +190,7 @@ func DefaultConfig(dataDir string) *Config {
 		MaxConnections:        0,
 		MaxConcurrency:        64,
 		TlsInsecureSkipVerify: false,
+		ContentCacheMaxBytes:  2 << 30,
 		Tasks: TasksConfig{
 			Download: TaskConfig{
 				Workers:  5,

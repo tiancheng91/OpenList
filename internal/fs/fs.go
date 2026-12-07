@@ -19,6 +19,7 @@ import (
 // then pass the actual path to the op package
 
 type ListArgs struct {
+	WebDirectory       bool
 	Refresh            bool
 	NoLog              bool
 	WithStorageDetails bool

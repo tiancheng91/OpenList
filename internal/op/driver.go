@@ -15,12 +15,14 @@ type DriverConstructor func() driver.Driver
 var driverMap = map[string]DriverConstructor{}
 var driverInfoMap = map[string]driver.Info{}
 
-func RegisterDriver(driver DriverConstructor) {
+func RegisterDriver(constructor DriverConstructor) {
 	// log.Infof("register driver: [%s]", config.Name)
-	tempDriver := driver()
+	tempDriver := constructor()
 	tempConfig := tempDriver.Config()
-	registerDriverItems(tempConfig, tempDriver.GetAddition())
-	driverMap[tempConfig.Name] = driver
+	_, metadataCache := tempDriver.(driver.PersistentObjectCodec)
+	_, contentCache := tempDriver.(driver.RawContentCache)
+	registerDriverItems(tempConfig, tempDriver.GetAddition(), metadataCache || contentCache)
+	driverMap[tempConfig.Name] = constructor
 }
 
 func GetDriver(name string) (DriverConstructor, error) {
@@ -43,13 +45,16 @@ func GetDriverInfoMap() map[string]driver.Info {
 	return driverInfoMap
 }
 
-func registerDriverItems(config driver.Config, addition driver.Additional) {
+func registerDriverItems(config driver.Config, addition driver.Additional, persistentCache bool) {
 	// log.Debugf("addition of %s: %+v", config.Name, addition)
 	tAddition := reflect.TypeOf(addition)
 	for tAddition.Kind() == reflect.Pointer {
 		tAddition = tAddition.Elem()
 	}
 	mainItems := getMainItems(config)
+	if persistentCache {
+		mainItems = append(mainItems, driver.Item{Name: "persistent_cache_policies", Type: conf.TypeText, Help: "JSON directory cache policies (mount-relative paths). Leave empty to disable."})
+	}
 	additionalItems := getAdditionalItems(tAddition, config.DefaultRoot)
 	driverInfoMap[config.Name] = driver.Info{
 		Common:     mainItems,

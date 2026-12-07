@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/cookie"
@@ -25,10 +27,14 @@ import (
 // do others that not defined in Driver interface
 
 func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
+	return d.requestContext(context.Background(), pathname, method, callback, resp)
+}
+
+func (d *QuarkOrUC) requestContext(ctx context.Context, pathname, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := d.conf.api + pathname
-	req := base.RestyClient.R()
+	req := base.RestyClient.R().SetContext(ctx)
 	req.SetHeaders(map[string]string{
-		"Cookie":  d.Cookie,
+		"Cookie":  d.cookieHeader(),
 		"Accept":  "application/json, text/plain, */*",
 		"Referer": d.conf.referer,
 	})
@@ -46,77 +52,165 @@ func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCal
 	if err != nil {
 		return nil, err
 	}
+	d.cookieMu.Lock()
+	defer d.cookieMu.Unlock()
 	__puus := cookie.GetCookie(res.Cookies(), "__puus")
-	if __puus != nil {
+	if __puus != nil && cookie.SetStr(d.Cookie, "__puus", __puus.Value) != d.Cookie {
 		d.Cookie = cookie.SetStr(d.Cookie, "__puus", __puus.Value)
 		op.MustSaveDriverStorage(d)
 	}
 
 	if d.UseTransCodingAddress && d.config.Name == "Quark" {
 		__pus := cookie.GetCookie(res.Cookies(), "__pus")
-		if __pus != nil {
+		if __pus != nil && cookie.SetStr(d.Cookie, "__pus", __pus.Value) != d.Cookie {
 			d.Cookie = cookie.SetStr(d.Cookie, "__pus", __pus.Value)
 			op.MustSaveDriverStorage(d)
 		}
 	}
 
+	if res.StatusCode() >= 400 {
+		return nil, &pageHTTPError{status: res.StatusCode(), retryAfter: res.Header().Get("Retry-After")}
+	}
 	if e.Status >= 400 || e.Code != 0 {
 		return nil, errors.New(e.Message)
 	}
 	return res.Body(), nil
 }
 
-func (d *QuarkOrUC) GetFiles(parent string) ([]model.Obj, error) {
-	files := make([]model.Obj, 0)
+func (d *QuarkOrUC) cookieHeader() string {
+	d.cookieMu.Lock()
+	defer d.cookieMu.Unlock()
+	return d.Cookie
+}
+
+type pageHTTPError struct {
+	status     int
+	retryAfter string
+}
+
+func (e *pageHTTPError) Error() string {
+	return fmt.Sprintf("Quark/UC request returned HTTP %d", e.status)
+}
+
+func (e *pageHTTPError) CacheErrorSummary() string { return e.Error() }
+
+type quarkCacheError string
+
+func (e quarkCacheError) Error() string             { return string(e) }
+func (e quarkCacheError) CacheErrorSummary() string { return string(e) }
+
+func (e *pageHTTPError) Is(target error) bool {
+	return e.status == http.StatusTooManyRequests && target == errs.TemporaryCapacity
+}
+
+func (e *pageHTTPError) RetryDelay() (time.Duration, bool) {
+	if e.status != http.StatusTooManyRequests && (e.status < 500 || e.status > 599) {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseInt(e.retryAfter, 10, 32); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second, true
+	}
+	if at, err := http.ParseTime(e.retryAfter); err == nil {
+		return max(0, time.Until(at)), true
+	}
+	return 0, true
+}
+
+func (d *QuarkOrUC) ListPage(ctx context.Context, dir model.Obj, cursor string) ([]model.Obj, string, error) {
+	return d.listPage(ctx, dir, cursor, true, d.metadataPageSize(op.IsMetadataRebuild(ctx)))
+}
+
+func (d *QuarkOrUC) metadataPageSize(rebuilding bool) int {
+	if rebuilding && d.config.Name == "Quark" {
+		return 200
+	}
+	return 100
+}
+
+func (d *QuarkOrUC) listPage(ctx context.Context, dir model.Obj, cursor string, strict bool, size int) ([]model.Obj, string, error) {
+	sortOrder := ""
+	if d.OrderBy != "none" {
+		sortOrder = "file_type:asc," + d.OrderBy + ":" + d.OrderDirection
+	}
+	return d.listPageSorted(ctx, dir, cursor, strict, size, sortOrder, d.OnlyListVideoFile)
+}
+
+const errPageCountMismatch = quarkCacheError("Quark/UC page length or total changed")
+
+func (d *QuarkOrUC) listPageSorted(ctx context.Context, dir model.Obj, cursor string, strict bool, size int, sortOrder string, videoOnly bool) ([]model.Obj, string, error) {
 	page := 1
-	size := 100
+	expected := -1
+	if cursor != "" {
+		var err error
+		number, total, encoded := strings.Cut(cursor, ":")
+		if encoded {
+			expected, err = strconv.Atoi(total)
+			if err != nil || expected < 0 {
+				return nil, "", errors.New("invalid Quark/UC page total")
+			}
+		}
+		page, err = strconv.Atoi(number)
+		if err != nil || page < 1 || page > 100000 {
+			return nil, "", errors.New("invalid Quark/UC page")
+		}
+	}
 	query := map[string]string{
-		"pdir_fid":             parent,
+		"pdir_fid":             dir.GetID(),
 		"_size":                strconv.Itoa(size),
+		"_page":                strconv.Itoa(page),
 		"_fetch_total":         "1",
 		"fetch_all_file":       "1",
 		"fetch_risk_file_name": "1",
 	}
-	if d.OrderBy != "none" {
-		query["_sort"] = "file_type:asc," + d.OrderBy + ":" + d.OrderDirection
+	if sortOrder != "" {
+		query["_sort"] = sortOrder
 	}
-	for {
-		query["_page"] = strconv.Itoa(page)
-		var resp SortResp
-		_, err := d.request("/file/sort", http.MethodGet, func(req *resty.Request) {
-			req.SetQueryParams(query)
-		}, &resp)
-		if err != nil {
-			return nil, err
-		}
-		for _, file := range resp.Data.List {
-			file.FileName = html.UnescapeString(file.FileName)
-			if d.OnlyListVideoFile {
-				// 开启后 只列出视频文件和文件夹
-				if file.IsDir() || file.Category == 1 {
-					files = append(files, &file)
-				}
-			} else {
-				files = append(files, &file)
-			}
-		}
-
-		if page*size >= resp.Metadata.Total {
-			break
-		}
-		page++
+	var resp SortResp
+	_, err := d.requestContext(ctx, "/file/sort", http.MethodGet, func(req *resty.Request) {
+		req.SetQueryParams(query)
+	}, &resp)
+	if err != nil {
+		return nil, "", err
 	}
-
-	return files, nil
+	if resp.Status >= 400 || resp.Code != 0 {
+		return nil, "", quarkCacheError(fmt.Sprintf("Quark/UC API status %d, code %d", resp.Status, resp.Code))
+	}
+	total := 0
+	if resp.Metadata.Total != nil {
+		total = *resp.Metadata.Total
+	}
+	offset := (page - 1) * size
+	num := len(resp.Data.List)
+	if strict && (resp.Metadata.Total == nil || total < 0 || num > size || (resp.Metadata.Page != 0 && resp.Metadata.Page != page)) {
+		return nil, "", quarkCacheError(fmt.Sprintf("invalid Quark/UC pagination: requested page %d, reported page %d, total %d, received %d", page, resp.Metadata.Page, total, num))
+	}
+	files := make([]model.Obj, 0, num)
+	for _, file := range resp.Data.List {
+		file.FileName = html.UnescapeString(file.FileName)
+		if !videoOnly || file.IsDir() || file.Category == 1 {
+			files = append(files, &file)
+		}
+	}
+	if strict && ((expected >= 0 && expected != total) || num != min(size, max(0, total-offset)) || (page > 1 && offset >= total)) {
+		return files, "", errPageCountMismatch
+	}
+	next := ""
+	if page*size < total {
+		next = strconv.Itoa(page + 1)
+		if strict {
+			next += ":" + strconv.Itoa(total)
+		}
+	}
+	return files, next, nil
 }
 
-func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
+func (d *QuarkOrUC) getDownloadLink(ctx context.Context, file model.Obj) (*model.Link, error) {
 	data := base.Json{
 		"fids": []string{file.GetID()},
 	}
 	var resp DownResp
 	ua := d.conf.ua
-	_, err := d.request("/file/download", http.MethodPost, func(req *resty.Request) {
+	_, err := d.requestContext(ctx, "/file/download", http.MethodPost, func(req *resty.Request) {
 		req.SetHeader("User-Agent", ua).
 			SetBody(data)
 	}, &resp)
@@ -124,10 +218,13 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 		return nil, err
 	}
 
+	if resp.Status >= 400 || resp.Code != 0 || len(resp.Data) == 0 || resp.Data[0].DownloadUrl == "" {
+		return nil, quarkCacheError(fmt.Sprintf("Quark/UC returned no download URL (API status %d, code %d)", resp.Status, resp.Code))
+	}
 	return &model.Link{
 		URL: resp.Data[0].DownloadUrl,
 		Header: http.Header{
-			"Cookie":     []string{d.Cookie},
+			"Cookie":     []string{d.cookieHeader()},
 			"Referer":    []string{d.conf.referer},
 			"User-Agent": []string{ua},
 		},
@@ -136,7 +233,7 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 	}, nil
 }
 
-func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
+func (d *QuarkOrUC) getTranscodingLink(ctx context.Context, file model.Obj) (*model.Link, error) {
 	data := base.Json{
 		"fid":         file.GetID(),
 		"resolutions": "low,normal,high,super,2k,4k",
@@ -145,7 +242,7 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 	var resp TranscodingResp
 	ua := d.conf.ua
 
-	_, err := d.request("/file/v2/play/project", http.MethodPost, func(req *resty.Request) {
+	_, err := d.requestContext(ctx, "/file/v2/play/project", http.MethodPost, func(req *resty.Request) {
 		req.SetHeader("User-Agent", ua).
 			SetBody(data)
 	}, &resp)
@@ -167,7 +264,19 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 	return nil, errors.New("no link found")
 }
 
-func (d *QuarkOrUC) upPre(file model.FileStreamer, parentId string) (UpPreResp, error) {
+// Some success envelopes include only status. An explicit failing code or
+// a non-success status always wins; a missing envelope is not confirmation.
+func successfulEnvelope(status int, code *int) bool {
+	if code != nil && *code != 0 {
+		return false
+	}
+	if status != 0 {
+		return status >= 200 && status < 300
+	}
+	return code != nil
+}
+
+func (d *QuarkOrUC) upPre(ctx context.Context, file model.FileStreamer, parentId string) (UpPreResp, error) {
 	now := time.Now()
 	data := base.Json{
 		"ccp_hash_update": true,
@@ -181,13 +290,13 @@ func (d *QuarkOrUC) upPre(file model.FileStreamer, parentId string) (UpPreResp, 
 		//"same_path_reuse": true,
 	}
 	var resp UpPreResp
-	_, err := d.request("/file/upload/pre", http.MethodPost, func(req *resty.Request) {
+	_, err := d.requestContext(ctx, "/file/upload/pre", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
 	}, &resp)
 	return resp, err
 }
 
-func (d *QuarkOrUC) upHash(md5, sha1, taskId string) (bool, error) {
+func (d *QuarkOrUC) upHash(ctx context.Context, md5, sha1, taskId string) (HashResp, error) {
 	data := base.Json{
 		"md5":     md5,
 		"sha1":    sha1,
@@ -195,10 +304,26 @@ func (d *QuarkOrUC) upHash(md5, sha1, taskId string) (bool, error) {
 	}
 	log.Debugf("hash: %+v", data)
 	var resp HashResp
-	_, err := d.request("/file/update/hash", http.MethodPost, func(req *resty.Request) {
+	body, err := d.requestContext(ctx, "/file/update/hash", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
-	}, &resp)
-	return resp.Data.Finish, err
+	}, nil)
+	if err != nil {
+		return resp, err
+	}
+	// Keep the existing completion decision even when optional metadata uses an unexpected shape.
+	var state struct {
+		Data struct {
+			Finish bool `json:"finish"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &state); err != nil {
+		return resp, err
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.Code != 0 || resp.Status >= 400 {
+		resp = HashResp{}
+	}
+	resp.Data.Finish = state.Data.Finish
+	return resp, nil
 }
 
 func (d *QuarkOrUC) upPart(ctx context.Context, pre UpPreResp, mineType string, partNumber int, bytes io.Reader) (string, error) {
@@ -217,8 +342,8 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 		"task_id": pre.Data.TaskId,
 	}
 	var resp UpAuthResp
-	_, err := d.request("/file/upload/auth", http.MethodPost, func(req *resty.Request) {
-		req.SetBody(data).SetContext(ctx)
+	_, err := d.requestContext(ctx, "/file/upload/auth", http.MethodPost, func(req *resty.Request) {
+		req.SetBody(data)
 	}, &resp)
 	if err != nil {
 		return "", err
@@ -253,13 +378,12 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 	defer res.Body.Close()
 
 	if res.StatusCode != 200 {
-		respBody, _ := io.ReadAll(res.Body)
-		return "", fmt.Errorf("up status: %d, error: %s", res.StatusCode, string(respBody))
+		return "", quarkCacheError(fmt.Sprintf("OSS part upload returned HTTP %d", res.StatusCode))
 	}
 	return res.Header.Get("Etag"), nil
 }
 
-func (d *QuarkOrUC) upCommit(pre UpPreResp, md5s []string) error {
+func (d *QuarkOrUC) upCommit(ctx context.Context, pre UpPreResp, md5s []string) error {
 	timeStr := time.Now().UTC().Format(http.TimeFormat)
 	log.Debugf("md5s: %+v", md5s)
 	bodyBuilder := strings.Builder{}
@@ -300,14 +424,14 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 	log.Debugf("xml: %s", body)
 	log.Debugf("auth data: %+v", data)
 	var resp UpAuthResp
-	_, err = d.request("/file/upload/auth", http.MethodPost, func(req *resty.Request) {
+	_, err = d.requestContext(ctx, "/file/upload/auth", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
 	}, &resp)
 	if err != nil {
 		return err
 	}
 	u := fmt.Sprintf("https://%s.%s/%s", pre.Data.Bucket, pre.Data.UploadUrl[7:], pre.Data.ObjKey)
-	res, err := base.RestyClient.R().
+	res, err := base.RestyClient.R().SetContext(ctx).
 		SetHeaders(map[string]string{
 			"Authorization":    resp.Data.AuthKey,
 			"Content-MD5":      contentMd5,
@@ -324,24 +448,27 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 		return err
 	}
 	if res.StatusCode() != 200 {
-		return fmt.Errorf("up status: %d, error: %s", res.StatusCode(), res.String())
+		return quarkCacheError(fmt.Sprintf("OSS upload commit returned HTTP %d", res.StatusCode()))
 	}
 	return nil
 }
 
-func (d *QuarkOrUC) upFinish(pre UpPreResp) error {
+func (d *QuarkOrUC) upFinish(ctx context.Context, pre UpPreResp) (HashResp, error) {
 	data := base.Json{
 		"obj_key": pre.Data.ObjKey,
 		"task_id": pre.Data.TaskId,
 	}
-	_, err := d.request("/file/upload/finish", http.MethodPost, func(req *resty.Request) {
+	var resp HashResp
+	body, err := d.requestContext(ctx, "/file/upload/finish", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
 	}, nil)
 	if err != nil {
-		return err
+		return resp, err
 	}
-	time.Sleep(time.Second)
-	return nil
+	if json.Unmarshal(body, &resp) != nil || resp.Code != 0 || resp.Status >= 400 {
+		resp = HashResp{}
+	}
+	return resp, nil
 }
 
 func (d *QuarkOrUC) memberInfo(ctx context.Context) (*MemberResp, error) {
