@@ -12,7 +12,9 @@ type Config struct {
 	CheckStatus bool   `json:"-"`
 	//info,success,warning,danger
 	Alert string `json:"alert"`
-	// whether to support overwrite upload
+	// AtomicPut drivers resolve name collisions and preserve existing entries on failure.
+	AtomicPut bool `json:"-"`
+	// Whether overwrites require the old file to be renamed first.
 	NoOverwriteUpload bool `json:"-"`
 	ProxyRangeOption  bool `json:"-"`
 	// if the driver returns Link without URL, this should be set to true

@@ -816,11 +816,15 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		log.Debugf("S3 upload acquired write lock after %s", locked.Sub(started))
 	}
 
-	fi, err := getPutDestination(ctx, storage, dstPath)
-	if err != nil && traceUpload && !errs.IsObjectNotFound(err) {
-		return errors.WithMessage(err, "verify upload destination")
+	var fi model.Obj
+	if !storage.Config().AtomicPut {
+		var err error
+		fi, err = getPutDestination(ctx, storage, dstPath)
+		if err != nil && traceUpload && !errs.IsObjectNotFound(err) {
+			return errors.WithMessage(err, "verify upload destination")
+		}
 	}
-	err = MakeDir(ctx, storage, dstDirPath)
+	err := MakeDir(ctx, storage, dstDirPath)
 	if err != nil && !errs.IsObjectAlreadyExists(err) {
 		return errors.WithMessagef(err, "failed to make dir [%s]", dstDirPath)
 	}
