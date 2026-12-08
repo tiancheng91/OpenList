@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -281,8 +282,8 @@ func TestMutationRequiresRemoteConfirmation(t *testing.T) {
 	base.RestyClient = resty.New()
 	t.Cleanup(func() { base.RestyClient = old })
 	for _, tc := range []struct {
-		body               string
-		ok, acceptedDelete bool
+		body         string
+		ok, accepted bool
 	}{
 		{`{"code":0,"status":200,"data":{"finish":true}}`, true, true},
 		{`{"code":123,"status":200}`, false, false}, {`{}`, false, false},
@@ -299,10 +300,10 @@ func TestMutationRequiresRemoteConfirmation(t *testing.T) {
 				t.Fatalf("delete: %v", err)
 			}
 			d.config.Name = "Quark"
-			if err := d.Remove(context.Background(), &File{Fid: "test"}); (err == nil) != tc.acceptedDelete {
+			if err := d.Remove(context.Background(), &File{Fid: "test"}); (err == nil) != tc.accepted {
 				t.Fatalf("Quark delete: %v", err)
 			}
-			if _, err := d.Rename(context.Background(), &File{Fid: "test"}, "other"); (err == nil) != tc.ok {
+			if obj, err := d.Rename(context.Background(), &File{Fid: "test"}, "other"); (err == nil) != tc.accepted || (obj != nil) != tc.ok {
 				t.Fatalf("rename: %v", err)
 			}
 		})
@@ -339,6 +340,48 @@ func TestParentProbeRejectsIncompleteOrForeignPage(t *testing.T) {
 			_, err := d.FindMissingReadObject(t.Context(), "/mldata")
 			if err == nil || errors.Is(err, errs.ObjectNotFound) != tc.missing {
 				t.Fatalf("unexpected lookup error: %v", err)
+			}
+		})
+	}
+}
+
+func TestQuarkDependentRenameChecksTaskOnce(t *testing.T) {
+	old := base.RestyClient
+	base.RestyClient = resty.New()
+	t.Cleanup(func() { base.RestyClient = old })
+	for _, tc := range []struct {
+		name, task string
+		success    bool
+	}{
+		{"completed", `{"code":0,"data":{"status":2,"task_id":"rename"}}`, true},
+		{"running", `{"code":0,"data":{"status":1}}`, false},
+		{"failed", `{"code":0,"data":{"status":3}}`, false},
+		{"wrong-task", `{"code":0,"data":{"status":2,"task_id":"other"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var submissions, reads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/file/rename":
+					submissions.Add(1)
+					fmt.Fprint(w, `{"status":200,"data":{"task_id":"rename"}}`)
+				case "/task":
+					reads.Add(1)
+					if r.Method != "GET" || r.URL.Query().Get("task_id") != "rename" || r.URL.Query().Get("retry_index") != "0" {
+						t.Error("unexpected task request")
+					}
+					fmt.Fprint(w, tc.task)
+				default:
+					t.Errorf("unexpected endpoint: %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			d := &QuarkOrUC{conf: Conf{api: srv.URL}}
+			d.config.Name = "Quark"
+			obj, err := d.Rename(context.WithValue(t.Context(), conf.RequireRenameCompletionKey, true), &File{Fid: "id"}, "new")
+			if (err == nil) != tc.success || (obj != nil) != tc.success || submissions.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("obj=%v err=%v submissions=%d reads=%d", obj, err, submissions.Load(), reads.Load())
 			}
 		})
 	}

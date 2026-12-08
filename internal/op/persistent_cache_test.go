@@ -944,3 +944,35 @@ func TestRebuildKeepsOnlyConfirmedContent(t *testing.T) {
 		}
 	}
 }
+
+func TestRecentDeleteTTLAndScope(t *testing.T) {
+	m := metadataMount{namespace: t.Name()}
+	const p = "/album/mldata"
+	key := m.deletionKey(p)
+	now := time.Now()
+	recentDeletes.Set(key, now)
+	for i := range 300 {
+		m.forgetDeleted(fmt.Sprintf("/other/%d", i), false)
+	}
+	m.forgetDeleted("/albums", true)
+	other := metadataMount{namespace: "another"}
+	if !m.recentlyDeleted(p) || other.recentlyDeleted(p) {
+		t.Fatal("unexpected deletion scope")
+	}
+	m.forgetDeleted("/album", true)
+	if m.recentlyDeleted(p) {
+		t.Fatal("parent change retained delete")
+	}
+	recentDeletes.Set(key, time.Now())
+	if !m.recentlyDeleted(p) {
+		t.Fatal("newer delete not recognized")
+	}
+	m.forgetDeleted(p, false)
+	if m.recentlyDeleted(p) {
+		t.Fatal("exact write retained delete")
+	}
+	recentDeletes.SetWithTTL(key, now, -time.Second)
+	if m.recentlyDeleted(p) {
+		t.Fatal("expired delete remained active")
+	}
+}

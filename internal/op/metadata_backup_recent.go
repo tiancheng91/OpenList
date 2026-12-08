@@ -194,6 +194,7 @@ func (m *metadataMount) recoverRecentBackup(ctx context.Context, db *pc.Store, s
 	if err = db.PublishRecovery(ctx, m.namespace, scope, complete, m.stagedContentDigest); err != nil {
 		return err
 	}
+	m.forgetDeleted(scope, true)
 	m.state.epoch++
 	return nil
 }

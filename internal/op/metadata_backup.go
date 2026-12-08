@@ -176,6 +176,7 @@ func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, da
 			return errors.New("policy root for backup creation is not a directory")
 		}
 		m.state.mu.Lock()
+		m.forgetDeleted(dir, true)
 		m.state.epoch++
 		e = db.Invalidate(ctx, m.namespace, dir)
 		m.state.mu.Unlock()
@@ -261,6 +262,7 @@ func (m *metadataMount) restoreBackup(ctx context.Context, db *pc.Store, scope, 
 	if err := db.Restore(ctx, m.namespace, scope, day, bytes.NewReader(data), m.stagedContentDigest); err != nil {
 		return err
 	}
+	m.forgetDeleted(scope, true)
 	m.state.epoch++
 	return nil
 }
@@ -336,6 +338,7 @@ func (m *metadataMount) recoverBackupPaths(ctx context.Context, db *pc.Store, sc
 	if err := db.PublishStage(ctx, m.namespace, scope, false); err != nil {
 		return err
 	}
+	m.forgetDeleted(scope, true)
 	m.state.epoch++
 	return nil
 }

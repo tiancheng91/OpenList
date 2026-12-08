@@ -222,6 +222,7 @@ func ClearPersistentMetadata(ctx context.Context, storage driver.Driver, scope s
 	}
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
+	m.forgetDeleted(scope, true)
 	m.state.epoch++
 	return db.ClearScope(ctx, m.namespace, scope)
 }
@@ -337,6 +338,7 @@ func (m *metadataMount) rebuild(ctx context.Context, db *pc.Store, policy pc.Pol
 	if err := db.PublishRecovery(ctx, m.namespace, policy.Path, len(partial) == 0, digest); err != nil {
 		return rebuildError("publish SQLite index failed", policy.Path, 0, err)
 	}
+	m.forgetDeleted(policy.Path, true)
 	return nil
 }
 

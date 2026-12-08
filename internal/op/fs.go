@@ -435,7 +435,7 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 			return nil, errors.WithStack(errs.PermissionDenied)
 		}
 
-		finishMutation, cacheErr := invalidateForWrite(ctx, storage, path)
+		finishMutation, cacheErr := invalidateForWrite(ctx, storage, true, path)
 		if cacheErr != nil {
 			return nil, cacheErr
 		}
@@ -512,7 +512,7 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(errs.PermissionDenied)
 	}
 
-	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcPath, stdpath.Join(dstDirPath, srcRawObj.GetName()))
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcObj.IsDir(), srcPath, stdpath.Join(dstDirPath, srcRawObj.GetName()))
 	if cacheErr != nil {
 		return cacheErr
 	}
@@ -571,6 +571,11 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 	return nil
 }
 
+// RenameAndWait marks a rename whose caller needs the new name for its next step.
+func RenameAndWait(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
+	return Rename(context.WithValue(ctx, conf.RequireRenameCompletionKey, true), storage, srcPath, dstName)
+}
+
 func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
 	srcPath = utils.FixAndCleanPath(srcPath)
 	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, srcPath, stdpath.Join(stdpath.Dir(srcPath), dstName))
@@ -595,7 +600,7 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	oldName := srcRawObj.GetName()
 	srcObj := model.UnwrapObjName(srcRawObj)
 
-	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcPath, stdpath.Join(stdpath.Dir(srcPath), dstName))
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcObj.IsDir(), srcPath, stdpath.Join(stdpath.Dir(srcPath), dstName))
 	if cacheErr != nil {
 		return cacheErr
 	}
@@ -682,7 +687,7 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		return errors.WithStack(errs.PermissionDenied)
 	}
 
-	finishMutation, cacheErr := invalidateForWrite(ctx, storage, stdpath.Join(dstDirPath, srcRawObj.GetName()))
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, srcObj.IsDir(), stdpath.Join(dstDirPath, srcRawObj.GetName()))
 	if cacheErr != nil {
 		return cacheErr
 	}
@@ -731,6 +736,7 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Remove(ctx context.Context, storage driver.Driver, path string) error {
+	nestedWrite := ctx.Value(cacheWriteKey{}) != nil
 	ctx, releaseWrite, writeErr := cacheWrite(ctx, storage, path)
 	if writeErr != nil {
 		return writeErr
@@ -743,6 +749,11 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 	path = utils.FixAndCleanPath(path)
 	if utils.PathEqual(path, "/") {
 		return errors.New("delete root folder is not allowed")
+	}
+	m := metadataFor(storage)
+	indexed := m != nil && m.codec != nil && pc.Match(m.policies, path).Metadata
+	if indexed && !nestedWrite && m.recentlyDeleted(path) {
+		return nil
 	}
 	rawObj, err := Get(ctx, storage, path, true)
 	if err != nil {
@@ -763,13 +774,16 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 
 	switch s := storage.(type) {
 	case driver.Remove:
-		finishMutation, cacheErr := invalidateForWrite(ctx, storage, path)
+		finishMutation, cacheErr := invalidateForWrite(ctx, storage, rawObj.IsDir(), path)
 		if cacheErr != nil {
 			return cacheErr
 		}
 		defer finishMutation()
 		err = s.Remove(ctx, model.UnwrapObjName(rawObj))
 		if err == nil {
+			if indexed && !rawObj.IsDir() {
+				recentDeletes.Set(m.deletionKey(path), time.Now())
+			}
 			confirmListRemoval(ctx, storage, path)
 			Cache.removeDirectoryObject(storage, dirPath, rawObj)
 		}
@@ -797,12 +811,13 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		dstDirPath, link = urlTreeSplitLineFormPath(stdpath.Join(dstDirPath, file.GetName()))
 		file = &stream.FileStream{Obj: &model.Object{Name: link}, Closers: utils.Closers{file}}
 	}
-	// if file exist and size = 0, delete it
+	// Reserve a unique staging name when deletion can finish asynchronously.
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
 	tempName := file.GetName() + ".openlist_to_delete"
 	tempPath := stdpath.Join(dstDirPath, tempName)
-	if traceUpload && storage.Config().NoOverwriteUpload {
+	stageOverwrite := storage.Config().NoOverwriteUpload && (traceUpload || storage.Config().AsyncDelete)
+	if stageOverwrite {
 		tempName = ".openlist-" + uuid.NewString() + ".tmp"
 		tempPath = stdpath.Join(dstDirPath, tempName)
 	}
@@ -855,13 +870,13 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		if traceUpload && fi.IsDir() {
 			return errs.NotFile
 		}
-		if fi.GetSize() == 0 && !(traceUpload && storage.Config().NoOverwriteUpload) {
+		if fi.GetSize() == 0 && !stageOverwrite {
 			err = Remove(ctx, storage, dstPath)
 			if err != nil {
 				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
 			}
 		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
-			err = Rename(ctx, storage, dstPath, tempName)
+			err = RenameAndWait(ctx, storage, dstPath, tempName)
 			if err != nil {
 				return err
 			}
@@ -895,13 +910,13 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 				return
 			}
 			if _, e = getUploadObject(cleanup, storage, dstPath); errs.IsObjectNotFound(e) {
-				if e = Rename(cleanup, storage, tempPath, file.GetName()); e != nil {
+				if e = RenameAndWait(cleanup, storage, tempPath, file.GetName()); e != nil {
 					log.WithError(e).Warn("restore prior upload version")
 				}
 			}
 		}()
 	}
-	finishMutation, cacheErr := invalidateForWrite(ctx, storage, dstPath)
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, false, dstPath)
 	if cacheErr != nil {
 		return cacheErr
 	}
@@ -963,7 +978,7 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	if renamed && !traceUpload {
 		if err != nil {
 			// upload failed, recover old obj
-			err := Rename(ctx, storage, tempPath, file.GetName())
+			err := RenameAndWait(ctx, storage, tempPath, file.GetName())
 			if err != nil {
 				log.Errorf("failed recover old obj: %+v", err)
 			}
@@ -1002,7 +1017,7 @@ func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url
 	if model.ObjHasMask(dstDir, model.NoWrite) {
 		return errors.WithStack(errs.PermissionDenied)
 	}
-	finishMutation, cacheErr := invalidateForWrite(ctx, storage, dstPath)
+	finishMutation, cacheErr := invalidateForWrite(ctx, storage, false, dstPath)
 	if cacheErr != nil {
 		return cacheErr
 	}

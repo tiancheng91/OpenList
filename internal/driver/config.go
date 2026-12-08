@@ -16,7 +16,9 @@ type Config struct {
 	AtomicPut bool `json:"-"`
 	// Whether overwrites require the old file to be renamed first.
 	NoOverwriteUpload bool `json:"-"`
-	ProxyRangeOption  bool `json:"-"`
+	// A successful remove may leave the old name occupied until a queued task runs.
+	AsyncDelete      bool `json:"-"`
+	ProxyRangeOption bool `json:"-"`
 	// if the driver returns Link without URL, this should be set to true
 	NoLinkURL bool `json:"-"`
 	// Link cache behaviour:

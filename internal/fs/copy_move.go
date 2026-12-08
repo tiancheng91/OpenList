@@ -156,7 +156,7 @@ func copyNamedInStorage(ctx context.Context, storage driver.Driver, srcPath, dst
 	srcName := stdpath.Base(srcPath)
 	stageObjPath := namedCopyStageObjectPath(stageDirPath, srcPath, "")
 	if srcName != dstName {
-		if err := op.Rename(stageCtx, storage, stageObjPath, dstName); err != nil {
+		if err := op.RenameAndWait(stageCtx, storage, stageObjPath, dstName); err != nil {
 			return errors.WithMessage(err, "failed rename object in staging directory")
 		}
 		stageObjPath = namedCopyStageObjectPath(stageDirPath, srcPath, dstName)

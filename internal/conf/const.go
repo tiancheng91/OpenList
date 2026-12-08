@@ -273,4 +273,5 @@ const (
 	SkipNoOverwriteKey
 	ThumbnailBaseURLKey
 	RemovePermanentlyKey
+	RequireRenameCompletionKey
 )

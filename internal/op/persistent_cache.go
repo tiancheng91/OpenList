@@ -166,6 +166,10 @@ var errRepeatedCacheCursor = errors.New("persistent cache scan received a repeat
 var metadataLookup singleflight.Group[model.Obj]
 
 func (m *metadataMount) get(ctx context.Context, p string, policy pc.Policy, bypass bool) (model.Obj, error) {
+	if !bypass && ctx.Value(cacheWriteKey{}) != m.state && !IsMetadataRebuild(ctx) && m.recentlyDeleted(p) {
+		m.state.hits.Add(1)
+		return nil, errs.ObjectNotFound
+	}
 	db, openErr := metadataStore()
 	epoch, stable := m.readEpoch(p, false)
 	hint := false
@@ -239,8 +243,14 @@ type uploadPathGetter interface {
 
 func getPutDestination(ctx context.Context, storage driver.Driver, p string) (model.Obj, error) {
 	if exactUploadLookup(ctx, storage) {
-		if m := metadataFor(storage); m != nil && m.uploadedUUIDAbsent(ctx, p) {
-			return nil, nil
+		if m := metadataFor(storage); m != nil {
+			// An accepted async delete can still occupy the remote name.
+			if storage.Config().AsyncDelete && m.recentlyDeleted(p) {
+				return getUploadObject(ctx, storage, p)
+			}
+			if m.uploadedUUIDAbsent(ctx, p) {
+				return nil, nil
+			}
 		}
 	}
 	return GetUnwrap(ctx, storage, p)
@@ -394,7 +404,7 @@ func cacheWrite(ctx context.Context, storage driver.Driver, paths ...string) (co
 
 // Durably remove potentially stale rows before an ambiguous remote mutation.
 // A crash between the remote call and recording its result leaves only misses.
-func invalidateForWrite(ctx context.Context, storage driver.Driver, paths ...string) (func(), error) {
+func invalidateForWrite(ctx context.Context, storage driver.Driver, subtree bool, paths ...string) (func(), error) {
 	finishWeb := invalidateWebLists(storage)
 	m := metadataFor(storage)
 	if m == nil {
@@ -416,6 +426,9 @@ func invalidateForWrite(ctx context.Context, storage driver.Driver, paths ...str
 	if err != nil {
 		finishWeb()
 		return nil, fmt.Errorf("invalidate persistent cache before remote mutation: %w", err)
+	}
+	for _, p := range paths {
+		m.forgetDeleted(p, subtree)
 	}
 	m.state.note(paths)
 	if m.state.active == nil {
@@ -603,6 +616,7 @@ func (m *metadataMount) recordList(ctx context.Context, p string, dir model.Obj,
 	if err := db.RecordList(ctx, m.namespace, refreshPath, rows); err != nil {
 		log.WithError(err).Warn("record verified persistent directory listing")
 	} else if refresh {
+		m.forgetDeleted(p, true)
 		m.state.note([]string{p})
 	}
 }

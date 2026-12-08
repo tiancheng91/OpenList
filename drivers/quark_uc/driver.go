@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -159,7 +160,7 @@ func (d *QuarkOrUC) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 }
 
 // Mutation endpoints may return application errors with HTTP 200.
-func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json) error {
+func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json) (completed bool, err error) {
 	var result struct {
 		Data struct {
 			Finish *bool  `json:"finish"`
@@ -168,19 +169,57 @@ func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json)
 		Code   *int `json:"code"`
 		Status int  `json:"status"`
 	}
-	_, err := d.requestContext(ctx, endpoint, http.MethodPost, func(req *resty.Request) { req.SetBody(data) }, &result)
+	_, err = d.requestContext(ctx, endpoint, http.MethodPost, func(req *resty.Request) { req.SetBody(data) }, &result)
+	if err != nil {
+		return false, err
+	}
+	if !successfulEnvelope(result.Status, result.Code) {
+		return false, errors.New("Quark/UC mutation was not confirmed")
+	}
+	if result.Data.Finish != nil && !*result.Data.Finish || result.Data.TaskID != "" && result.Data.Finish == nil {
+		if d.config.Name == "Quark" {
+			if endpoint == "/file/rename" && ctx.Value(conf.RequireRenameCompletionKey) == true {
+				if err := d.confirmRenameTask(ctx, result.Data.TaskID); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+			return false, nil
+		}
+		return false, errors.New("Quark/UC mutation completion is pending; retry the operation")
+	}
+	return true, nil
+}
+
+// A dependent operation gets one bounded status read; never submit the rename twice.
+func (d *QuarkOrUC) confirmRenameTask(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("Quark did not provide a task ID to confirm the rename")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(250 * time.Millisecond):
+	}
+	var task struct {
+		Status int
+		Code   *int
+		Data   struct {
+			TaskID string `json:"task_id"`
+			Status *int
+		}
+	}
+	_, err := d.requestContext(ctx, "/task", http.MethodGet, func(r *resty.Request) { r.SetQueryParams(map[string]string{"task_id": id, "retry_index": "0"}) }, &task)
 	if err != nil {
 		return err
 	}
-	if !successfulEnvelope(result.Status, result.Code) {
-		return errors.New("Quark/UC mutation was not confirmed")
+	if !successfulEnvelope(task.Status, task.Code) || task.Data.Status == nil || (task.Data.TaskID != "" && task.Data.TaskID != id) {
+		return errors.New("Quark did not confirm the requested rename task")
 	}
-	if result.Data.Finish != nil && !*result.Data.Finish || result.Data.TaskID != "" && result.Data.Finish == nil {
-		// A successful Quark delete envelope acknowledges the queued deletion.
-		if d.config.Name == "Quark" && endpoint == "/file/delete" {
-			return nil
-		}
-		return errors.New("Quark/UC mutation completion is pending; retry the operation")
+	if *task.Data.Status != 2 {
+		return fmt.Errorf("Quark rename task is not complete (status %d)", *task.Data.Status)
 	}
 	return nil
 }
@@ -190,7 +229,8 @@ func (d *QuarkOrUC) Rename(ctx context.Context, srcObj model.Obj, newName string
 		"fid":       srcObj.GetID(),
 		"file_name": newName,
 	}
-	if err := d.mutate(ctx, "/file/rename", data); err != nil {
+	completed, err := d.mutate(ctx, "/file/rename", data)
+	if err != nil || !completed {
 		return nil, err
 	}
 	// This operation renames the given FID in place.
@@ -212,7 +252,8 @@ func (d *QuarkOrUC) Remove(ctx context.Context, obj model.Obj) error {
 		"exclude_fids": []string{},
 		"filelist":     []string{obj.GetID()},
 	}
-	return d.mutate(ctx, "/file/delete", data)
+	_, err := d.mutate(ctx, "/file/delete", data)
+	return err
 }
 
 func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) (model.Obj, error) {

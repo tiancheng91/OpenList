@@ -52,6 +52,8 @@ type quarkWriteOrigin struct {
 	pending                              []byte
 	taskPolls, deleteRequests            int
 	nextID                               int
+	renameStillRunning                   bool
+	renameChecks, uploadRequests         int
 }
 
 func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -191,13 +193,13 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		for p, id := range o.paths {
-			if id == q.ID {
+			if id == q.ID && !o.renameStillRunning {
 				delete(o.paths, p)
 				o.paths[path.Join(path.Dir(p), q.Name)] = id
 				break
 			}
 		}
-		response(nil)
+		response(map[string]any{"task_id": "rename-task", "finish": false})
 	case "/file/delete":
 		o.deleteRequests++
 		var q struct {
@@ -216,9 +218,19 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		response(map[string]any{"task_id": "delete-task", "finish": false})
 	case "/task":
+		if r.Method == "GET" && r.URL.Query().Get("task_id") == "rename-task" && r.URL.Query().Get("retry_index") == "0" {
+			o.renameChecks++
+			status := 2
+			if o.renameStillRunning {
+				status = 1
+			}
+			response(map[string]any{"task_id": "rename-task", "status": status})
+			break
+		}
 		o.taskPolls++
 		return nil, fmt.Errorf("unexpected task poll after delete acknowledgement")
 	case "/file/upload/pre":
+		o.uploadRequests++
 		var q struct {
 			Name   string `json:"file_name"`
 			Parent string `json:"pdir_fid"`
@@ -449,6 +461,45 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			t.Fatalf("parent=%s lists=%d err=%v", origin.uploadParent, origin.rootLists, err)
 		}
 	})
+	t.Run("accepted delete in incomplete parent", func(t *testing.T) {
+		const key = "12345/mldata"
+		put := func(body string) {
+			t.Helper()
+			if _, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader(body), int64(len(body))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put("old")
+		if _, err := backend.DeleteObject(ctx, "photos", key); err != nil {
+			t.Fatal(err)
+		}
+		origin.watchedPath = "/ente/" + key
+		origin.pathLookups = 0
+		probes, deletes := origin.albumLists, origin.deleteRequests
+		if _, err := backend.DeleteObject(ctx, "photos", key); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := backend.HeadObject(ctx, "photos", key); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {
+				t.Fatalf("HEAD after delete: %v", err)
+			}
+		}
+		if _, err := backend.GetObject(ctx, "photos", key, nil); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {
+			t.Fatalf("GET after delete: %v", err)
+		}
+		if origin.pathLookups != 0 || origin.albumLists != probes || origin.deleteRequests != deletes {
+			t.Fatal("recent delete reached remote lookup")
+		}
+		put("replacement")
+		head, err := backend.HeadObject(ctx, "photos", key)
+		if err != nil || head.Size != 11 {
+			t.Fatalf("HEAD after recreation: %v, %v", head, err)
+		}
+		if _, err := backend.DeleteObject(ctx, "photos", key); err != nil {
+			t.Fatal(err)
+		}
+		origin.pathLookups = 0
+	})
 	t.Run("UUID PUT uses published membership and preserves overwrite", func(t *testing.T) {
 		const first = "12345/ab112233445566778899aabbccddeeff"
 		const second = "12345/53cab700-9df5-438e-aa0f-c3c3746115d3"
@@ -516,6 +567,19 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		}
 		if origin.pathLookups != 0 || origin.albumLists != 2 {
 			t.Fatalf("deleted key triggered remote lookup: exact=%d lists=%d", origin.pathLookups, origin.albumLists)
+		}
+
+		put(pendingKey, "recreated")
+		if origin.pathLookups == 0 {
+			t.Fatal("recreation skipped exact lookup after accepted async delete")
+		}
+
+		origin.renameStillRunning = true
+		checks, uploads := origin.renameChecks, origin.uploadRequests
+		_, err := backend.PutObject(ctx, "photos", second, nil, strings.NewReader("retry"), 5)
+		origin.renameStillRunning = false
+		if err == nil || origin.renameChecks != checks+1 || origin.uploadRequests != uploads || origin.paths["/ente/"+second] != id {
+			t.Fatal("unconfirmed rename did not stop overwrite before upload")
 		}
 	})
 	origin.failRootDetail = true
