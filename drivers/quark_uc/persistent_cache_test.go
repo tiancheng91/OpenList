@@ -358,12 +358,13 @@ func TestQuarkDependentRenameConfirmation(t *testing.T) {
 		{"completed on retry", `{"code":0,"data":{"status":1}}`, `{"code":0,"data":{"status":2}}`, true},
 		{"service unavailable", "503", `{"code":0,"data":{"status":2}}`, true},
 		{"missing status", `{"code":0,"data":{}}`, `{"code":0,"data":{"status":2}}`, true},
-		{"slow queries", "timeout", "timeout", false},
+		{"slow first response", "slow running", `{"code":0,"data":{"status":2}}`, true},
 		{"failed", `{"code":0,"data":{"status":3}}`, "", false},
 		{"wrong-task", `{"code":0,"data":{"status":2,"task_id":"other"}}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var submissions, reads atomic.Int32
+			firstResponse := make(chan time.Time, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
@@ -378,12 +379,17 @@ func TestQuarkDependentRenameConfirmation(t *testing.T) {
 					body := tc.first
 					if attempt > 0 {
 						body = tc.last
+						if tc.first == "slow running" && time.Since(<-firstResponse) < 250*time.Millisecond {
+							t.Error("retried before the delay after the first response elapsed")
+						}
 					}
 					switch body {
 					case "503":
 						w.WriteHeader(http.StatusServiceUnavailable)
-					case "timeout":
-						<-r.Context().Done()
+					case "slow running":
+						time.Sleep(300 * time.Millisecond)
+						firstResponse <- time.Now()
+						fmt.Fprint(w, `{"code":0,"data":{"status":1}}`)
 					default:
 						fmt.Fprint(w, body)
 					}
@@ -394,14 +400,10 @@ func TestQuarkDependentRenameConfirmation(t *testing.T) {
 			defer srv.Close()
 			d := &QuarkOrUC{conf: Conf{api: srv.URL}}
 			d.config.Name = "Quark"
-			started := time.Now()
 			obj, err := d.Rename(context.WithValue(t.Context(), conf.RequireRenameCompletionKey, true), &File{Fid: "id"}, "new")
 			wantReads := int32(1)
 			if tc.last != "" {
 				wantReads++
-			}
-			if tc.first == "timeout" && time.Since(started) > 650*time.Millisecond {
-				t.Error("exceeded confirmation budget and scheduling tolerance")
 			}
 			if (err == nil) != tc.success || (obj != nil) != tc.success || submissions.Load() != 1 || reads.Load() != wantReads {
 				t.Fatalf("obj=%v err=%v submissions=%d reads=%d", obj, err, submissions.Load(), reads.Load())

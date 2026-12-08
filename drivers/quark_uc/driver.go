@@ -192,28 +192,18 @@ func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json)
 	return true, nil
 }
 
-// Poll the accepted task within a single budget before starting a dependent write.
+// Check an accepted rename before starting a dependent write.
 func (d *QuarkOrUC) confirmRenameTask(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("Quark did not provide a task ID to confirm the rename")
 	}
-	const confirmationBudget = 500 * time.Millisecond
-	const firstPoll = 250 * time.Millisecond
-	const queryBudget = (confirmationBudget - firstPoll) / 2
-	start := time.Now()
 	for attempt := 0; ; attempt++ {
-		queryAt := start.Add(firstPoll + time.Duration(attempt)*queryBudget)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Until(queryAt)):
+		case <-time.After(250 * time.Millisecond):
 		}
-		queryCtx, cancel := context.WithDeadline(ctx, queryAt.Add(queryBudget))
-		retry, err := d.readRenameTask(queryCtx, id, attempt)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+		retry, err := d.readRenameTask(ctx, id, attempt)
 		if !retry || attempt == 1 {
 			return err
 		}
