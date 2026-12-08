@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -105,93 +106,84 @@ func matchUploadFID(files []uploadLookupFile, id string) (uploadLookupFile, erro
 	return *match, nil
 }
 
-// Some Quark deployments return unrelated records from GET /file. Search
-// one bounded page by basename, using the exact path result's FID as identity.
-func (d *QuarkOrUC) searchUploadFID(ctx context.Context, name, id string) (uploadLookupFile, error) {
-	hits, err := d.searchByName(ctx, name, false)
-	if err != nil {
-		return uploadLookupFile{}, err
+// probeParent reads at most one page of direct children. An incomplete page
+// cannot prove absence or uniqueness by name; an already confirmed FID is exact.
+func (d *QuarkOrUC) probeParent(ctx context.Context, p, expectedID string) (uploadLookupFile, error) {
+	parentID := d.GetRootId()
+	if parent := path.Dir(p); parent != "/" {
+		hit, err := d.lookupUploadPath(ctx, parent)
+		if err != nil {
+			return uploadLookupFile{}, err
+		}
+		if file, known := hit.fileKind(); known && file {
+			return uploadLookupFile{}, errs.ObjectNotFound
+		}
+		parentID = hit.Fid
 	}
-	f, err := matchUploadFID(hits, id)
-	if err != nil {
-		return uploadLookupFile{}, fmt.Errorf("Quark exact path confirmed but name search could not verify its object: %w", err)
+	if parentID == "" {
+		return uploadLookupFile{}, quarkCacheError("Quark lookup requires a parent FID")
 	}
-	return f, nil
-}
-
-func (d *QuarkOrUC) searchByName(ctx context.Context, name string, requireComplete bool) ([]uploadLookupFile, error) {
+	const limit = 100
 	var result struct {
 		Status   int
 		Code     *int
 		Data     struct{ List []uploadLookupFile }
 		Metadata struct {
 			Total *int `json:"_total"`
+			Page  int  `json:"_page"`
 		}
 	}
-	_, err := d.requestContext(ctx, "/file/search", http.MethodGet, func(r *resty.Request) {
-		r.SetQueryParams(map[string]string{"q": name, "_page": "1", "_size": "50", "_fetch_total": "1"})
+	_, err := d.requestContext(ctx, "/file/sort", http.MethodGet, func(r *resty.Request) {
+		r.SetQueryParams(map[string]string{"pdir_fid": parentID, "_page": "1", "_size": strconv.Itoa(limit), "_fetch_total": "1", "fetch_all_file": "1", "fetch_risk_file_name": "1", "_sort": "updated_at:desc"})
 	}, &result)
 	if err != nil {
-		return nil, err
+		return uploadLookupFile{}, err
 	}
-	if !successfulEnvelope(result.Status, result.Code) {
-		return nil, quarkCacheError("Quark name search did not confirm success")
+	list, total := result.Data.List, result.Metadata.Total
+	if !successfulEnvelope(result.Status, result.Code) || list == nil || total == nil || *total < 0 || len(list) != min(*total, limit) || (result.Metadata.Page != 0 && result.Metadata.Page != 1) {
+		return uploadLookupFile{}, quarkCacheError("Quark parent directory returned an inconsistent page")
 	}
-	hits := result.Data.List
-	if hits == nil {
-		return nil, quarkCacheError("Quark name search returned no list")
-	}
-	if requireComplete && ((result.Metadata.Total != nil && *result.Metadata.Total != len(hits)) || (result.Metadata.Total == nil && len(hits) >= 50)) {
-		return nil, quarkCacheError("Quark name search was incomplete")
-	}
-	return hits, nil
-}
-
-// Quark path_list can omit regular files. Only accept a unique match in
-// the verified physical parent; never adopt a same-name hit from elsewhere.
-func (d *QuarkOrUC) FindMissingReadObject(ctx context.Context, p string) (model.Obj, error) {
-	parentID := d.GetRootId()
-	if parent := path.Dir(p); parent != "/" {
-		obj, err := d.GetUploadObject(ctx, parent)
-		if err != nil {
-			return nil, err
+	var found *uploadLookupFile
+	for i := range list {
+		hit := &list[i]
+		if hit.FileName == "" || hit.Parent != "" && hit.Parent != parentID {
+			return uploadLookupFile{}, quarkCacheError("Quark parent directory returned an invalid child")
 		}
-		if !obj.IsDir() {
-			return nil, errs.ObjectNotFound
-		}
-		parentID = obj.GetID()
-	}
-	name := path.Base(p)
-	hits, err := d.searchByName(ctx, name, true)
-	if err != nil {
-		return nil, err
-	}
-	var found *File
-	for _, hit := range hits {
-		if html.UnescapeString(hit.FileName) != name {
-			continue
-		}
-		if hit.Parent == "" {
-			return nil, quarkCacheError("Quark name search omitted parent identity")
-		}
-		if hit.Parent != parentID {
+		if html.UnescapeString(hit.FileName) != path.Base(p) || expectedID != "" && hit.Fid != expectedID {
 			continue
 		}
 		file, known := hit.fileKind()
-		if found != nil || hit.Fid == "" || !known || (file && (hit.Bytes == nil || *hit.Bytes < 0)) {
-			return nil, quarkCacheError("Quark name search returned ambiguous or incomplete metadata")
+		if found != nil || hit.Fid == "" || !known || file && (hit.Bytes == nil || *hit.Bytes < 0) {
+			return uploadLookupFile{}, quarkCacheError("Quark parent directory returned ambiguous or incomplete child metadata")
 		}
-		hit.FileName = name
-		hit.File.File = file
-		if hit.Bytes != nil {
-			hit.File.Size = *hit.Bytes
-		}
-		found = &hit.File
+		found = hit
 	}
-	if found == nil || (d.OnlyListVideoFile && found.File && found.Category != 1) {
+	if *total > limit && (found == nil || expectedID == "") {
+		return uploadLookupFile{}, quarkCacheError("Quark parent lookup exceeded its one-page limit")
+	}
+	if found == nil {
+		if expectedID != "" {
+			return uploadLookupFile{}, quarkCacheError("Quark parent directory did not confirm the expected FID")
+		}
+		return uploadLookupFile{}, errs.ObjectNotFound
+	}
+	return *found, nil
+}
+
+func (d *QuarkOrUC) FindMissingReadObject(ctx context.Context, p string) (model.Obj, error) {
+	hit, err := d.probeParent(ctx, p, "")
+	if err != nil {
+		return nil, err
+	}
+	hit.FileName = path.Base(p)
+	hit.File.File, _ = hit.fileKind()
+	if d.OnlyListVideoFile && hit.File.File && hit.Category != 1 {
 		return nil, errs.ObjectNotFound
 	}
-	return found, nil
+	if hit.Bytes != nil {
+		hit.File.Size = *hit.Bytes
+	}
+	return &hit.File, nil
 }
 
 func ambiguousUploadPath(p string) bool {
@@ -205,11 +197,9 @@ func ambiguousUploadPath(p string) bool {
 	return false
 }
 
-// GetUploadObject resolves a mount-relative path without enumerating siblings.
-// Only a successful, explicitly empty path result means the target is absent.
-func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, error) {
+func (d *QuarkOrUC) lookupUploadPath(ctx context.Context, p string) (uploadLookupFile, error) {
 	if ambiguousUploadPath(p) {
-		return nil, quarkCacheError("ambiguous mapped name in Quark upload path")
+		return uploadLookupFile{}, quarkCacheError("ambiguous mapped name in Quark upload path")
 	}
 	target := p
 	var rootPath string
@@ -217,11 +207,11 @@ func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, e
 	if root != "0" {
 		f, err := d.fileByUploadID(ctx, root)
 		if err != nil {
-			return nil, err
+			return uploadLookupFile{}, err
 		}
 		isFile, known := f.fileKind()
 		if !known || isFile || !strings.HasPrefix(f.Path, "/") || path.Clean(f.Path) != f.Path || f.Path == "/" {
-			return nil, quarkCacheError("Quark did not confirm the mounted root directory path")
+			return uploadLookupFile{}, quarkCacheError("Quark did not confirm the mounted root directory path")
 		}
 		rootPath = f.Path
 		target = path.Join(rootPath, p)
@@ -237,13 +227,13 @@ func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, e
 	}
 	_, err := d.requestContext(ctx, "/file/info/path_list", http.MethodPost, func(r *resty.Request) { r.SetBody(map[string]any{"file_path": paths, "namespace": "0"}) }, &result)
 	if err != nil {
-		return nil, err
+		return uploadLookupFile{}, err
 	}
 	if result.Code != nil && (result.Status >= 400 || *result.Code != 0) {
-		return nil, quarkCacheError(fmt.Sprintf("Quark path lookup returned API status %d, code %d", result.Status, *result.Code))
+		return uploadLookupFile{}, quarkCacheError(fmt.Sprintf("Quark path lookup returned API status %d, code %d", result.Status, *result.Code))
 	}
 	if !successfulEnvelope(result.Status, result.Code) || result.Data == nil {
-		return nil, quarkCacheError("Quark exact upload path lookup failed")
+		return uploadLookupFile{}, quarkCacheError("Quark exact upload path lookup failed")
 	}
 	var targetHit uploadLookupFile
 	rootConfirmed := rootPath == ""
@@ -254,34 +244,46 @@ func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, e
 		case rootPath != "" && hit.Path == rootPath && hit.Fid == root && !rootConfirmed:
 			rootConfirmed = true
 		default:
-			return nil, quarkCacheError("ambiguous Quark exact upload path result")
+			return uploadLookupFile{}, quarkCacheError("ambiguous Quark exact upload path result")
 		}
 	}
 	if !rootConfirmed {
-		return nil, quarkCacheError("Quark mount root changed during upload lookup")
+		return uploadLookupFile{}, quarkCacheError("Quark mount root changed during upload lookup")
 	}
 	if targetHit.Fid == "" {
-		return nil, errs.ObjectNotFound
+		return uploadLookupFile{}, errs.ObjectNotFound
 	}
-	// path_list can already supply the directory identity, avoiding GET /file
-	// which sometimes returns unrelated siblings for a directory FID.
-	if file, known := targetHit.fileKind(); known && !file && html.UnescapeString(targetHit.FileName) == path.Base(p) {
+	return targetHit, nil
+}
+
+func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, error) {
+	targetHit, err := d.lookupUploadPath(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	// Use exact path metadata directly when all required file attributes are known.
+	file, known := targetHit.fileKind()
+	completeFile := targetHit.Bytes != nil && *targetHit.Bytes >= 0 && !d.OnlyListVideoFile && !d.UseTransCodingAddress
+	if known && (!file || completeFile) && html.UnescapeString(targetHit.FileName) == path.Base(p) {
 		targetHit.FileName = path.Base(p)
-		targetHit.File.File = false
+		targetHit.File.File = file
+		if file {
+			targetHit.File.Size = *targetHit.Bytes
+		}
 		return &targetHit.File, nil
 	}
 	id := targetHit.Fid
 	f, err := d.fileByUploadID(ctx, id)
 	var missing missingFIDDetails
 	if errors.As(err, &missing) {
-		f, err = d.searchUploadFID(ctx, path.Base(p), id)
+		f, err = d.probeParent(ctx, p, id)
 	}
 	if err != nil {
 		return nil, err
 	}
 	f.FileName = html.UnescapeString(f.FileName)
 	isFile, known := f.fileKind()
-	if f.FileName != path.Base(p) || (f.Path != "" && f.Path != target) || !known || (isFile && (f.Bytes == nil || *f.Bytes < 0)) {
+	if f.FileName != path.Base(p) || (f.Path != "" && f.Path != targetHit.Path) || !known || (isFile && (f.Bytes == nil || *f.Bytes < 0)) {
 		return nil, quarkCacheError("Quark upload target metadata mismatch")
 	}
 	f.File.File = isFile

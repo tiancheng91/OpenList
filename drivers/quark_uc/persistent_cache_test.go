@@ -213,7 +213,9 @@ func TestExactUploadLookup(t *testing.T) {
 		missing, success bool
 	}{
 		{"new", `{"code":0,"data":[]}`, true, false},
+		{"inline-file", `{"code":0,"data":[{"file_path":"/dir/a","fid":"abc","file_name":"a","file":true,"size":9}]}`, false, true},
 		{"existing", `{"code":0,"data":[{"file_path":"/dir/a","fid":"abc"}]}`, false, true},
+		{"unrelated-fid-detail", `{"code":0,"data":[{"file_path":"/dir/a","fid":"abc"}]}`, false, true},
 		{"status-missing-file", `{"status":200,"data":[]}`, true, false},
 		{"missing-envelope", `{"data":[]}`, false, false},
 		{"unauthorized", `{"status":401,"data":[]}`, false, false},
@@ -231,15 +233,33 @@ func TestExactUploadLookup(t *testing.T) {
 						Paths     []string `json:"file_path"`
 						Namespace string   `json:"namespace"`
 					}
-					if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || len(q.Paths) != 1 || q.Paths[0] != "/dir/a" || q.Namespace != "0" {
+					if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || len(q.Paths) != 1 || q.Namespace != "0" {
+						t.Error("invalid path request")
+						return
+					}
+					if tc.name == "unrelated-fid-detail" && q.Paths[0] == "/dir" {
+						fmt.Fprint(w, `{"code":0,"data":[{"file_path":"/dir","fid":"parent"}]}`)
+						return
+					}
+					if q.Paths[0] != "/dir/a" {
 						t.Error("unexpected exact path request")
 					}
 					fmt.Fprint(w, tc.response)
 				case "/file":
-					if !tc.success || r.Method != "GET" || r.URL.Query().Get("fids") != "abc" {
+					if tc.name == "unrelated-fid-detail" {
+						fmt.Fprint(w, `{"code":0,"data":[{"fid":"wrong"}]}`)
+						return
+					}
+					if tc.name != "existing" || r.Method != "GET" || r.URL.Query().Get("fids") != "abc" {
 						t.Error("unexpected detail request")
 					}
 					fmt.Fprint(w, `{"code":0,"data":{"list":[{"fid":"abc","file_name":"a","dir":false,"size":9}]}}`)
+				case "/file/sort":
+					if tc.name != "unrelated-fid-detail" || r.URL.Query().Get("pdir_fid") != "parent" {
+						t.Error("unexpected parent probe")
+						return
+					}
+					fmt.Fprint(w, `{"code":0,"metadata":{"_total":2},"data":{"list":[{"fid":"wrong","file_name":"a","file":true,"size":7},{"fid":"abc","file_name":"a","file":true,"size":9}]}}`)
 				default:
 					t.Errorf("unexpected endpoint %s", r.URL.Path)
 					w.WriteHeader(400)
@@ -280,6 +300,41 @@ func TestMutationRequiresRemoteConfirmation(t *testing.T) {
 			}
 			if _, err := d.Rename(context.Background(), &File{Fid: "test"}, "other"); (err == nil) != tc.ok {
 				t.Fatalf("rename: %v", err)
+			}
+		})
+	}
+}
+
+func TestParentProbeRejectsIncompleteOrForeignPage(t *testing.T) {
+	old := base.RestyClient
+	base.RestyClient = resty.New()
+	t.Cleanup(func() { base.RestyClient = old })
+	for _, tc := range []struct {
+		name        string
+		total       int
+		childParent string
+		missing     bool
+	}{
+		{"empty", 0, "", true}, {"foreign", 1, "another-directory", false}, {"over-budget", 101, "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/file/sort" || r.URL.Query().Get("pdir_fid") != "0" || r.URL.Query().Get("_page") != "1" {
+					t.Errorf("unexpected request %s", r.URL)
+				}
+				list := make([]map[string]any, 0)
+				for i := 0; i < min(100, tc.total); i++ {
+					list = append(list, map[string]any{"fid": strconv.Itoa(i), "file": true, "size": 7, "file_name": fmt.Sprint("other", i), "pdir_fid": tc.childParent})
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{"code": 0, "metadata": map[string]int{"_total": tc.total}, "data": map[string]any{"list": list}})
+			}))
+			defer srv.Close()
+			d := &QuarkOrUC{conf: Conf{api: srv.URL}}
+			d.RootFolderID = "0"
+			_, err := d.FindMissingReadObject(t.Context(), "/mldata")
+			if err == nil || errors.Is(err, errs.ObjectNotFound) != tc.missing {
+				t.Fatalf("unexpected lookup error: %v", err)
 			}
 		})
 	}

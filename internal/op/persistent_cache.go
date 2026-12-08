@@ -192,6 +192,9 @@ func (m *metadataMount) get(ctx context.Context, p string, policy pc.Policy, byp
 		}
 	}
 	m.state.misses.Add(1)
+	if stable && !bypass && exactUploadLookup(ctx, m.storage) && ctx.Value(s3ReadLookupKey{}) == true && m.indexConfirmsAbsent(ctx, p) {
+		return nil, errs.ObjectNotFound
+	}
 
 	obj, err, _ := metadataLookup.Do(fmt.Sprintf("%s/%d/%t/%t/%t/%t/%s", m.namespace, epoch, hint, bypass, exactUploadLookup(ctx, m.storage), ctx.Value(s3ReadLookupKey{}) == true, p), func() (model.Obj, error) {
 		var obj model.Obj
@@ -243,13 +246,16 @@ func getPutDestination(ctx context.Context, storage driver.Driver, p string) (mo
 	return GetUnwrap(ctx, storage, p)
 }
 
-// uploadedUUIDAbsent applies only to new-object placement. Readers and
-// post-upload verification must still resolve an exact miss remotely.
+// Only UUID uploads may skip destination resolution.
 func (m *metadataMount) uploadedUUIDAbsent(ctx context.Context, p string) bool {
 	name := path.Base(p)
 	if (len(name) != 32 && len(name) != 36) || uuid.Validate(name) != nil {
 		return false
 	}
+	return m.indexConfirmsAbsent(ctx, p)
+}
+
+func (m *metadataMount) indexConfirmsAbsent(ctx context.Context, p string) bool {
 	d, ok := m.storage.(interface{ CanUseListingForUpload(string) bool })
 	if !ok || !d.CanUseListingForUpload(p) {
 		return false

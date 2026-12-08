@@ -36,7 +36,7 @@ const pendingUploadName = "147224f4-ad98-4054-b9fa-5d77bd2c3db5"
 
 type quarkWriteOrigin struct {
 	blocking, resume                     chan struct{}
-	coldSearches                         int
+	coldProbes                           int
 	watchedPath                          string
 	pathLookups, albumLists              int
 	allowAlbumList                       bool
@@ -86,7 +86,12 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 	case "/config":
 		response(nil)
 	case "/file/sort":
-		if o.allowAlbumList && r.URL.Query().Get("pdir_fid") == "album-folder" {
+		if r.URL.Query().Get("pdir_fid") == "folder" && r.URL.Query().Get("_sort") == "updated_at:desc" {
+			o.coldProbes++
+			io.WriteString(w, `{"code":0,"metadata":{"_total":1},"data":{"list":[{"fid":"cold-fid","pdir_fid":"folder","file_name":"cold-uuid","file":true,"size":17}]}}`)
+			return w.Result(), nil
+		}
+		if (o.allowAlbumList || r.URL.Query().Get("_sort") == "updated_at:desc") && r.URL.Query().Get("pdir_fid") == "album-folder" {
 			o.albumLists++
 			var entries []map[string]any
 			for p, id := range o.paths {
@@ -116,7 +121,7 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 			if fid := o.paths[p]; fid != "" && (p == "/ente" || fid == "album-folder") {
 				hit := map[string]any{"file_path": p, "fid": fid}
-				if fid == "album-folder" {
+				if fid == "album-folder" || !o.failRootDetail {
 					hit["dir"] = true
 					hit["file"] = false
 					hit["file_name"] = path.Base(p)
@@ -176,29 +181,6 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 		}
 		return nil, fmt.Errorf("unknown FID")
-	case "/file/search":
-		if r.URL.Query().Get("q") == pendingUploadName {
-			id := o.paths["/ente/12345/"+pendingUploadName]
-			response(map[string]any{"list": []any{map[string]any{"fid": id, "pdir_fid": "album-folder", "file_name": pendingUploadName, "file": true, "size": len(o.content[id])}}})
-			return w.Result(), nil
-		}
-		if name := r.URL.Query().Get("q"); name == "cold-uuid" || name == "other-only" {
-			o.coldSearches++
-			hits := []map[string]any{{"fid": "wrong", "pdir_fid": "elsewhere", "file_name": name, "file": true, "size": 999}}
-			if name == "cold-uuid" {
-				hits = append(hits, map[string]any{"fid": "cold-fid", "pdir_fid": "folder", "file_name": name, "file": true, "size": 17})
-			}
-			response(map[string]any{"list": hits})
-			return w.Result(), nil
-		}
-		if r.URL.Query().Get("q") != "ente" || r.URL.Query().Get("_page") != "1" {
-			return nil, fmt.Errorf("unexpected search")
-		}
-		records := []map[string]any{{"fid": "wrong", "file_name": "ente", "dir": true}}
-		if !o.failRootDetail {
-			records = append(records, map[string]any{"fid": "folder", "file_name": "ente", "dir": true})
-		}
-		response(map[string]any{"list": records})
 	case "/file/rename":
 		var q struct {
 			ID   string `json:"fid"`
@@ -421,8 +403,8 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		if siblingErr != nil || siblingHeadErr != nil || sibling.Size != 4 {
 			t.Fatalf("sibling PUT and immediate HEAD: put=%v head=%v object=%v", siblingErr, siblingHeadErr, sibling)
 		}
-		if origin.coldSearches != 1 {
-			t.Fatalf("cold HEAD searched %d times", origin.coldSearches)
+		if origin.coldProbes != 1 {
+			t.Fatalf("cold HEAD searched %d times", origin.coldProbes)
 		}
 		if err != nil || head.Size != int64(len(origin.content[origin.paths["/ente/uuid"]])) {
 			t.Fatalf("confirmed object hidden during concurrent PUT: %v %v", head, err)
@@ -435,8 +417,8 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 				t.Fatalf("cold HEAD: %v %v", head, err)
 			}
 		}
-		if origin.coldSearches != 1 {
-			t.Fatalf("expected one search across two HEADs, got %d", origin.coldSearches)
+		if origin.coldProbes != 1 {
+			t.Fatalf("expected one parent probe across two HEADs, got %d", origin.coldProbes)
 		}
 		if _, err := backend.HeadObject(ctx, "photos", "other-only"); err == nil {
 			t.Fatal("accepted same name from another parent")
@@ -508,10 +490,24 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			t.Fatalf("recover pending upload: %v %v", head, e)
 		}
 		files, e := op.List(ctx, d, "/ente/12345", listArgs)
-		if e != nil || len(files) != 4 || origin.albumLists != 1 {
+		if e != nil || len(files) != 4 || origin.albumLists != 2 {
 			t.Fatalf("HEAD failed to restore directory listing: count=%d, lists=%d, err=%v", len(files), origin.albumLists, e)
 		}
 
+		// A complete parent plus a confirmed delete is an exact local miss.
+		origin.watchedPath = "/ente/" + pendingKey
+		origin.pathLookups = 0
+		if _, err := backend.DeleteObject(ctx, "photos", pendingKey); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := backend.HeadObject(ctx, "photos", pendingKey); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {
+				t.Fatalf("HEAD after delete: %v", err)
+			}
+		}
+		if origin.pathLookups != 0 || origin.albumLists != 2 {
+			t.Fatalf("deleted key triggered remote lookup: exact=%d lists=%d", origin.pathLookups, origin.albumLists)
+		}
 	})
 	origin.failRootDetail = true
 	err := op.CreateMetadataBackup(ctx, d, "/ente")
