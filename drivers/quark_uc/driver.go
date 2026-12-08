@@ -9,6 +9,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -191,18 +192,35 @@ func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json)
 	return true, nil
 }
 
-// A dependent operation gets one bounded status read; never submit the rename twice.
+// Poll the accepted task within a single budget before starting a dependent write.
 func (d *QuarkOrUC) confirmRenameTask(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("Quark did not provide a task ID to confirm the rename")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(250 * time.Millisecond):
+	const confirmationBudget = 500 * time.Millisecond
+	const firstPoll = 250 * time.Millisecond
+	const queryBudget = (confirmationBudget - firstPoll) / 2
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		queryAt := start.Add(firstPoll + time.Duration(attempt)*queryBudget)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(queryAt)):
+		}
+		queryCtx, cancel := context.WithDeadline(ctx, queryAt.Add(queryBudget))
+		retry, err := d.readRenameTask(queryCtx, id, attempt)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !retry || attempt == 1 {
+			return err
+		}
 	}
+}
+
+func (d *QuarkOrUC) readRenameTask(ctx context.Context, id string, attempt int) (retry bool, err error) {
 	var task struct {
 		Status int
 		Code   *int
@@ -211,17 +229,23 @@ func (d *QuarkOrUC) confirmRenameTask(ctx context.Context, id string) error {
 			Status *int
 		}
 	}
-	_, err := d.requestContext(ctx, "/task", http.MethodGet, func(r *resty.Request) { r.SetQueryParams(map[string]string{"task_id": id, "retry_index": "0"}) }, &task)
+	_, err = d.requestContext(ctx, "/task", http.MethodGet, func(r *resty.Request) {
+		r.SetQueryParams(map[string]string{"task_id": id, "retry_index": strconv.Itoa(attempt)})
+	}, &task)
 	if err != nil {
-		return err
+		return true, err
 	}
-	if !successfulEnvelope(task.Status, task.Code) || task.Data.Status == nil || (task.Data.TaskID != "" && task.Data.TaskID != id) {
-		return errors.New("Quark did not confirm the requested rename task")
+	if task.Data.TaskID != "" && task.Data.TaskID != id {
+		return false, errors.New("Quark returned a different rename task")
 	}
-	if *task.Data.Status != 2 {
-		return fmt.Errorf("Quark rename task is not complete (status %d)", *task.Data.Status)
+	if !successfulEnvelope(task.Status, task.Code) || task.Data.Status == nil {
+		return true, errors.New("Quark did not confirm the requested rename task")
 	}
-	return nil
+	status := *task.Data.Status
+	if status != 2 {
+		return status == 0 || status == 1, fmt.Errorf("Quark rename task is not complete (status %d)", status)
+	}
+	return false, nil
 }
 
 func (d *QuarkOrUC) Rename(ctx context.Context, srcObj model.Obj, newName string) (model.Obj, error) {

@@ -345,18 +345,22 @@ func TestParentProbeRejectsIncompleteOrForeignPage(t *testing.T) {
 	}
 }
 
-func TestQuarkDependentRenameChecksTaskOnce(t *testing.T) {
+func TestQuarkDependentRenameConfirmation(t *testing.T) {
 	old := base.RestyClient
 	base.RestyClient = resty.New()
 	t.Cleanup(func() { base.RestyClient = old })
 	for _, tc := range []struct {
-		name, task string
-		success    bool
+		name, first, last string
+		success           bool
 	}{
-		{"completed", `{"code":0,"data":{"status":2,"task_id":"rename"}}`, true},
-		{"running", `{"code":0,"data":{"status":1}}`, false},
-		{"failed", `{"code":0,"data":{"status":3}}`, false},
-		{"wrong-task", `{"code":0,"data":{"status":2,"task_id":"other"}}`, false},
+		{"completed", `{"code":0,"data":{"status":2,"task_id":"rename"}}`, "", true},
+		{"running", `{"code":0,"data":{"status":1}}`, `{"code":0,"data":{"status":1}}`, false},
+		{"completed on retry", `{"code":0,"data":{"status":1}}`, `{"code":0,"data":{"status":2}}`, true},
+		{"service unavailable", "503", `{"code":0,"data":{"status":2}}`, true},
+		{"missing status", `{"code":0,"data":{}}`, `{"code":0,"data":{"status":2}}`, true},
+		{"slow queries", "timeout", "timeout", false},
+		{"failed", `{"code":0,"data":{"status":3}}`, "", false},
+		{"wrong-task", `{"code":0,"data":{"status":2,"task_id":"other"}}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var submissions, reads atomic.Int32
@@ -367,11 +371,22 @@ func TestQuarkDependentRenameChecksTaskOnce(t *testing.T) {
 					submissions.Add(1)
 					fmt.Fprint(w, `{"status":200,"data":{"task_id":"rename"}}`)
 				case "/task":
-					reads.Add(1)
-					if r.Method != "GET" || r.URL.Query().Get("task_id") != "rename" || r.URL.Query().Get("retry_index") != "0" {
+					attempt := reads.Add(1) - 1
+					if r.Method != "GET" || r.URL.Query().Get("task_id") != "rename" || r.URL.Query().Get("retry_index") != strconv.Itoa(int(attempt)) {
 						t.Error("unexpected task request")
 					}
-					fmt.Fprint(w, tc.task)
+					body := tc.first
+					if attempt > 0 {
+						body = tc.last
+					}
+					switch body {
+					case "503":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "timeout":
+						<-r.Context().Done()
+					default:
+						fmt.Fprint(w, body)
+					}
 				default:
 					t.Errorf("unexpected endpoint: %s", r.URL.Path)
 				}
@@ -379,8 +394,16 @@ func TestQuarkDependentRenameChecksTaskOnce(t *testing.T) {
 			defer srv.Close()
 			d := &QuarkOrUC{conf: Conf{api: srv.URL}}
 			d.config.Name = "Quark"
+			started := time.Now()
 			obj, err := d.Rename(context.WithValue(t.Context(), conf.RequireRenameCompletionKey, true), &File{Fid: "id"}, "new")
-			if (err == nil) != tc.success || (obj != nil) != tc.success || submissions.Load() != 1 || reads.Load() != 1 {
+			wantReads := int32(1)
+			if tc.last != "" {
+				wantReads++
+			}
+			if tc.first == "timeout" && time.Since(started) > 650*time.Millisecond {
+				t.Error("exceeded confirmation budget and scheduling tolerance")
+			}
+			if (err == nil) != tc.success || (obj != nil) != tc.success || submissions.Load() != 1 || reads.Load() != wantReads {
 				t.Fatalf("obj=%v err=%v submissions=%d reads=%d", obj, err, submissions.Load(), reads.Load())
 			}
 		})

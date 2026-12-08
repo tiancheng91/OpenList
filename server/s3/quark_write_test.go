@@ -218,7 +218,7 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		response(map[string]any{"task_id": "delete-task", "finish": false})
 	case "/task":
-		if r.Method == "GET" && r.URL.Query().Get("task_id") == "rename-task" && r.URL.Query().Get("retry_index") == "0" {
+		if r.Method == "GET" && r.URL.Query().Get("task_id") == "rename-task" && (r.URL.Query().Get("retry_index") == "0" || r.URL.Query().Get("retry_index") == "1") {
 			o.renameChecks++
 			status := 2
 			if o.renameStillRunning {
@@ -578,7 +578,7 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		checks, uploads := origin.renameChecks, origin.uploadRequests
 		_, err := backend.PutObject(ctx, "photos", second, nil, strings.NewReader("retry"), 5)
 		origin.renameStillRunning = false
-		if err == nil || origin.renameChecks != checks+1 || origin.uploadRequests != uploads || origin.paths["/ente/"+second] != id {
+		if err == nil || origin.renameChecks != checks+2 || origin.uploadRequests != uploads || origin.paths["/ente/"+second] != id {
 			t.Fatal("unconfirmed rename did not stop overwrite before upload")
 		}
 	})
