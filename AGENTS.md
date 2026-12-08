@@ -58,3 +58,7 @@ Examples:
 If you are not one of the listed assistants, do not add a `Co-authored-by` trailer.
 
 Instead, ask the human collaborator to provide the exact `Co-authored-by` trailer to use. Do not invent, infer, or generate one yourself.
+
+## Release artifacts
+
+Publish compiled binaries and distribution archives as GitHub Release assets. Keep them out of Git commits on every branch. If asset upload fails, report the failure.

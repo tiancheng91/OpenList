@@ -176,6 +176,10 @@ func (d *QuarkOrUC) mutate(ctx context.Context, endpoint string, data base.Json)
 		return errors.New("Quark/UC mutation was not confirmed")
 	}
 	if result.Data.Finish != nil && !*result.Data.Finish || result.Data.TaskID != "" && result.Data.Finish == nil {
+		// A successful Quark delete envelope acknowledges the queued deletion.
+		if d.config.Name == "Quark" && endpoint == "/file/delete" {
+			return nil
+		}
 		return errors.New("Quark/UC mutation completion is pending; retry the operation")
 	}
 	return nil

@@ -50,6 +50,7 @@ type quarkWriteOrigin struct {
 	paths                                map[string]string
 	content                              map[string][]byte
 	pending                              []byte
+	taskPolls, deleteRequests            int
 	nextID                               int
 }
 
@@ -198,6 +199,7 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		response(nil)
 	case "/file/delete":
+		o.deleteRequests++
 		var q struct {
 			IDs []string `json:"filelist"`
 		}
@@ -212,7 +214,10 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 				}
 			}
 		}
-		response(nil)
+		response(map[string]any{"task_id": "delete-task", "finish": false})
+	case "/task":
+		o.taskPolls++
+		return nil, fmt.Errorf("unexpected task poll after delete acknowledgement")
 	case "/file/upload/pre":
 		var q struct {
 			Name   string `json:"file_name"`
@@ -497,8 +502,12 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		// A complete parent plus a confirmed delete is an exact local miss.
 		origin.watchedPath = "/ente/" + pendingKey
 		origin.pathLookups = 0
+		beforeDeletes, beforePolls := origin.deleteRequests, origin.taskPolls
 		if _, err := backend.DeleteObject(ctx, "photos", pendingKey); err != nil {
 			t.Fatal(err)
+		}
+		if origin.deleteRequests-beforeDeletes != 1 || origin.taskPolls != beforePolls {
+			t.Fatal("expected one DELETE and zero task reads")
 		}
 		for range 2 {
 			if _, err := backend.HeadObject(ctx, "photos", pendingKey); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {

@@ -281,12 +281,12 @@ func TestMutationRequiresRemoteConfirmation(t *testing.T) {
 	base.RestyClient = resty.New()
 	t.Cleanup(func() { base.RestyClient = old })
 	for _, tc := range []struct {
-		body string
-		ok   bool
+		body               string
+		ok, acceptedDelete bool
 	}{
-		{`{"code":0,"status":200,"data":{"finish":true}}`, true},
-		{`{"code":123,"status":200}`, false}, {`{}`, false},
-		{`{"code":0,"data":{"task_id":"task","finish":false}}`, false},
+		{`{"code":0,"status":200,"data":{"finish":true}}`, true, true},
+		{`{"code":123,"status":200}`, false, false}, {`{}`, false, false},
+		{`{"code":0,"data":{"task_id":"task","finish":false}}`, false, true},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -297,6 +297,10 @@ func TestMutationRequiresRemoteConfirmation(t *testing.T) {
 			d := &QuarkOrUC{conf: Conf{api: srv.URL}}
 			if err := d.Remove(context.Background(), &File{Fid: "test"}); (err == nil) != tc.ok {
 				t.Fatalf("delete: %v", err)
+			}
+			d.config.Name = "Quark"
+			if err := d.Remove(context.Background(), &File{Fid: "test"}); (err == nil) != tc.acceptedDelete {
+				t.Fatalf("Quark delete: %v", err)
 			}
 			if _, err := d.Rename(context.Background(), &File{Fid: "test"}, "other"); (err == nil) != tc.ok {
 				t.Fatalf("rename: %v", err)
