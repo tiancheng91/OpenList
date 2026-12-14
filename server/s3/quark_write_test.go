@@ -35,7 +35,7 @@ import (
 const pendingUploadName = "147224f4-ad98-4054-b9fa-5d77bd2c3db5"
 
 type quarkWriteOrigin struct {
-	largeCollisionPage                   bool
+	collisionRank                        int
 	detailMisses, detailReads            int
 	delayedPath                          string
 	postUploadReads                      int
@@ -107,12 +107,20 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 				}
 			}
 			total := len(entries)
-			if o.largeCollisionPage {
+			if o.collisionRank > 0 {
+				query := r.URL.Query()
+				if query.Get("_page") != "1" || query.Get("_size") != "200" || query.Get("_sort") != "updated_at:desc" {
+					return nil, fmt.Errorf("unexpected collision query")
+				}
+				entries = nil
 				total = 15000
-				for len(entries) < 100 {
+				for len(entries) < o.collisionRank-1 {
 					name := fmt.Sprintf("other-%d", len(entries))
 					entries = append(entries, map[string]any{"fid": name, "file_name": name, "file": true, "size": 1})
 				}
+				original := strings.TrimSuffix(o.uploadPath, "(1)")
+				entries = append(entries, map[string]any{"fid": o.paths[original], "file_name": path.Base(original), "file": true, "size": 3})
+				entries = entries[:200]
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "metadata": map[string]int{"_total": total, "_page": 1}, "data": map[string]any{"list": entries}})
 			return w.Result(), nil
@@ -315,7 +323,7 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		if o.paths[o.uploadPath] != "" {
 			return nil, fmt.Errorf("existing file was not moved before replacement")
 		}
-		if o.uploadName == "duplicate-uuid" || o.uploadName == "reject-uuid" {
+		if o.collisionRank > 0 || o.uploadName == "reject-uuid" {
 			o.paths[o.uploadPath] = "hidden-original"
 			o.content["hidden-original"] = []byte("old")
 			o.uploadName += "(1)"
@@ -661,8 +669,8 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 
 	t.Run("replace missed original using numbered upload FID", func(t *testing.T) {
 		const key = "12345/duplicate-uuid"
-		origin.largeCollisionPage = true
-		defer func() { origin.largeCollisionPage = false }()
+		origin.collisionRank = 200
+		defer func() { origin.collisionRank = 0 }()
 		uploads, lists, deletes := origin.uploadRequests, origin.albumLists, origin.deleteRequests
 		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
 		if err != nil || origin.uploadRequests != uploads+1 || origin.albumLists != lists+1 || origin.deleteRequests != deletes+1 {
@@ -682,6 +690,17 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
 		if err == nil || origin.deleteRequests != deletes || origin.paths["/ente/"+key] != "hidden-original" || string(origin.content["hidden-original"]) != "old" {
 			t.Fatalf("failed promotion lost original: %v", err)
+		}
+	})
+	t.Run("original at rank 201 stays outside the collision page", func(t *testing.T) {
+		origin.collisionRank = 201
+		defer func() { origin.collisionRank = 0 }()
+		const key = "12345/outside-page"
+		lists, deletes, renames := origin.albumLists, origin.deleteRequests, origin.renameChecks
+		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
+		if err == nil || !strings.Contains(err.Error(), "one-page limit") || origin.albumLists != lists+1 ||
+			origin.deleteRequests != deletes || origin.renameChecks != renames || origin.paths["/ente/"+key] != "hidden-original" {
+			t.Fatalf("unexpected out-of-page recovery: %v, lists=%d", err, origin.albumLists-lists)
 		}
 	})
 	t.Run("opt-in shard mkdir returns FID", func(t *testing.T) {

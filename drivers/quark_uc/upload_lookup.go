@@ -128,7 +128,10 @@ func (d *QuarkOrUC) probeChild(ctx context.Context, parentID, name, expectedID s
 	if parentID == "" {
 		return uploadLookupFile{}, quarkCacheError("Quark lookup requires a parent FID")
 	}
-	const limit = 100
+	limit := 100
+	if collision {
+		limit = 200
+	}
 	var result struct {
 		Status   int
 		Code     *int
