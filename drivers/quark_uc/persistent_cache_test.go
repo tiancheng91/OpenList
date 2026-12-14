@@ -411,3 +411,23 @@ func TestQuarkDependentRenameConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestNumberedUploadName(t *testing.T) {
+	for _, tc := range []struct {
+		want, got string
+		match     bool
+	}{
+		{"uuid", "uuid(1)", true},
+		{"uuid", "uuid(123)", true},
+		{"uuid.enc", "uuid (2).enc", true},
+		{"uuid", "uuid(0)", false},
+		{"uuid", "uuid(other)", false},
+		{"uuid", "uuid2(1)", false},
+		{"uuid", "uuid(1)/other", false},
+		{"uuid.enc", "uuid(1).jpg", false},
+	} {
+		if numberedUploadName(tc.want, tc.got) != tc.match {
+			t.Errorf("unexpected collision decision for %q and %q", tc.want, tc.got)
+		}
+	}
+}

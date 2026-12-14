@@ -594,6 +594,12 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	if err != nil {
 		return errors.WithMessage(err, "failed to get src object")
 	}
+	return renameKnown(ctx, storage, srcPath, dstName, srcRawObj)
+}
+
+// renameKnown uses the already resolved FID while the caller holds the write lock.
+func renameKnown(ctx context.Context, storage driver.Driver, srcPath, dstName string, srcRawObj model.Obj) error {
+	var err error
 	if model.ObjHasMask(srcRawObj, model.NoRename) {
 		return errors.WithStack(errs.PermissionDenied)
 	}
@@ -793,6 +799,34 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 	return errors.WithStack(err)
 }
 
+// SuffixedUpload carries the verified object created by this write.
+type SuffixedUpload struct{ File, Original model.Obj }
+
+func (*SuffixedUpload) Error() string { return "upload stored under a numbered name" }
+
+func promoteUpload(ctx context.Context, storage driver.Driver, target string, uploaded model.Obj) (model.Obj, error) {
+	renamer, ok := storage.(driver.RenameResult)
+	if !ok {
+		return nil, errs.NotImplement
+	}
+	source := stdpath.Join(stdpath.Dir(target), uploaded.GetName())
+	finish, err := invalidateForWrite(ctx, storage, false, source)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	obj, err := renamer.Rename(ctx, uploaded, stdpath.Base(target))
+	if err != nil {
+		return nil, err
+	}
+	if obj == nil || obj.GetID() != uploaded.GetID() || obj.GetName() != stdpath.Base(target) {
+		return nil, errors.New("could not confirm the renamed upload")
+	}
+	confirmListRemoval(ctx, storage, source)
+	Cache.removeDirectoryObject(storage, stdpath.Dir(source), uploaded)
+	return obj, nil
+}
+
 func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) error {
 	defer func() {
 		if err := file.Close(); err != nil {
@@ -885,21 +919,15 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			file.SetExist(fi)
 		}
 	}
-	if renamed && traceUpload {
+	if traceUpload {
 		// Leave the old bytes under their unique name if the remote outcome is ambiguous.
 		defer func() {
-			if err == nil && !uploadCommitted {
+			if !renamed || (err == nil && !uploadCommitted) {
 				return
 			}
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			var old model.Obj
-			var e error
-			if err == nil {
-				old, e = GetUnwrap(cleanup, storage, tempPath)
-			} else {
-				old, e = getUploadObject(cleanup, storage, tempPath)
-			}
+			old, e := GetUnwrap(cleanup, storage, tempPath)
 			if e != nil || old.GetID() != fi.GetID() {
 				return
 			}
@@ -936,6 +964,23 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	}
 	if traceUpload {
 		log.Debugf("S3 upload driver write took %s", time.Since(remoteStart))
+	}
+	var conflict *SuffixedUpload
+	if traceUpload && errors.As(err, &conflict) {
+		strict := context.WithValue(ctx, conf.RequireRenameCompletionKey, true)
+		err = nil
+		if conflict.Original != nil {
+			if renamed {
+				err = errors.New("another file appeared during upload replacement")
+			} else {
+				fi = conflict.Original
+				err = renameKnown(strict, storage, dstPath, tempName, fi)
+				renamed = err == nil
+			}
+		}
+		if err == nil {
+			newObj, err = promoteUpload(strict, storage, dstPath, conflict.File)
+		}
 	}
 	var pending *PendingUploadMetadata
 	if traceUpload && errors.As(err, &pending) {

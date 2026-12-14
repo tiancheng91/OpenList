@@ -121,6 +121,10 @@ func (d *QuarkOrUC) probeParent(ctx context.Context, p, expectedID string) (uplo
 		}
 		parentID = hit.Fid
 	}
+	return d.probeChild(ctx, parentID, path.Base(p), expectedID, false)
+}
+
+func (d *QuarkOrUC) probeChild(ctx context.Context, parentID, name, expectedID string, collision bool) (uploadLookupFile, error) {
 	if parentID == "" {
 		return uploadLookupFile{}, quarkCacheError("Quark lookup requires a parent FID")
 	}
@@ -150,7 +154,7 @@ func (d *QuarkOrUC) probeParent(ctx context.Context, p, expectedID string) (uplo
 		if hit.FileName == "" || hit.Parent != "" && hit.Parent != parentID {
 			return uploadLookupFile{}, quarkCacheError("Quark parent directory returned an invalid child")
 		}
-		if html.UnescapeString(hit.FileName) != path.Base(p) || expectedID != "" && hit.Fid != expectedID {
+		if html.UnescapeString(hit.FileName) != name || expectedID != "" && hit.Fid != expectedID {
 			continue
 		}
 		file, known := hit.fileKind()
@@ -159,7 +163,9 @@ func (d *QuarkOrUC) probeParent(ctx context.Context, p, expectedID string) (uplo
 		}
 		found = hit
 	}
-	if *total > limit && (found == nil || expectedID == "") {
+	// A numbered upload establishes a collision in this specific parent.
+	// For ordinary reads keep requiring a complete page or a known FID.
+	if *total > limit && (found == nil || expectedID == "" && !collision) {
 		return uploadLookupFile{}, quarkCacheError("Quark parent lookup exceeded its one-page limit")
 	}
 	if found == nil {
@@ -297,6 +303,52 @@ func (d *QuarkOrUC) GetUploadObject(ctx context.Context, p string) (model.Obj, e
 	return &f.File, nil
 }
 
+// Quark may append (n) to the whole name or insert it before the extension.
+func numberedUploadName(want, got string) bool {
+	if want == "" || path.Base(want) != want {
+		return false
+	}
+	for _, ext := range []string{"", path.Ext(want)} {
+		stem := strings.TrimSuffix(want, ext)
+		tail, ok := strings.CutPrefix(got, stem)
+		if !ok {
+			continue
+		}
+		digits, ok := strings.CutSuffix(strings.TrimPrefix(tail, " "), ")"+ext)
+		if !ok || !strings.HasPrefix(digits, "(") {
+			continue
+		}
+		if n, err := strconv.ParseUint(digits[1:], 10, 64); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *QuarkOrUC) suffixedUpload(ctx context.Context, r uploadResult, parent string, stream model.FileStreamer) (model.Obj, error) {
+	obj := r.verifiedFile(parent, stream)
+	if obj == nil || !numberedUploadName(stream.GetName(), r.FileName) || d.OnlyListVideoFile || ambiguousUploadPath(stream.GetName()) {
+		return nil, quarkCacheError("Quark stored the upload under a different filename")
+	}
+	conflict := &op.SuffixedUpload{File: obj}
+	old, err := d.probeChild(ctx, parent, stream.GetName(), "", true)
+	if errs.IsObjectNotFound(err) {
+		return nil, conflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	isFile, _ := old.fileKind()
+	if !isFile || old.Fid == obj.Fid {
+		return nil, quarkCacheError("Quark could not identify a distinct original file")
+	}
+	old.File.File = true
+	old.File.Size = *old.Bytes
+	old.FileName = stream.GetName()
+	conflict.Original = &old.File
+	return nil, conflict
+}
+
 // Hash-completion responses may omit the filename. Resolve the returned FID
 // directly in that case. Download URLs and headers never enter the index.
 func (d *QuarkOrUC) uploadedObject(ctx context.Context, r uploadResult, parent string, stream model.FileStreamer) (model.Obj, error) {
@@ -314,8 +366,9 @@ func (d *QuarkOrUC) uploadedObject(ctx context.Context, r uploadResult, parent s
 	if !indexed {
 		return nil, nil
 	}
-	if r.FileName != "" && r.FileName != stream.GetName() {
-		return nil, quarkCacheError("Quark stored the upload under a different filename")
+	differentName := r.FileName != "" && r.FileName != stream.GetName()
+	if differentName && (r.verifiedFile(parent, stream) != nil || !r.Finish || r.Fid == "" || !numberedUploadName(stream.GetName(), r.FileName)) {
+		return d.suffixedUpload(ctx, r, parent, stream)
 	}
 	if !r.Finish || r.Fid == "" {
 		log.Debugf("Quark upload needs exact path lookup (finish=%t, has_fid=%t)", r.Finish, r.Fid != "")
@@ -337,21 +390,24 @@ func (d *QuarkOrUC) uploadedObject(ctx context.Context, r uploadResult, parent s
 		if err != nil || f.Fid != r.Fid {
 			continue
 		}
+		f.Finish = true
 		if f.FileName != "" && f.FileName != stream.GetName() {
-			return nil, quarkCacheError("Quark stored the upload under a different filename")
+			return d.suffixedUpload(ctx, f, parent, stream)
 		}
 		if (f.Parent != "" && f.Parent != parent) ||
 			(f.ReportedSize != nil && *f.ReportedSize != stream.GetSize()) ||
 			(f.ReportedFile != nil && !*f.ReportedFile) {
 			return nil, quarkCacheError("Quark upload finished but its target metadata could not be verified")
 		}
-		f.Finish = true
 		if obj := f.verified(parent, stream); obj != nil && (!needsCategory || f.ReportedCategory != nil) {
 			if d.OnlyListVideoFile && obj.Category != 1 {
 				return nil, nil
 			}
 			return obj, nil
 		}
+	}
+	if differentName {
+		return nil, quarkCacheError("Quark could not verify the suffixed upload")
 	}
 	// Let the indexed S3 path lookup fill the missing metadata. Returning a
 	// write error here would cause clients to submit the completed upload again.

@@ -254,7 +254,14 @@ type uploadResult struct {
 }
 
 func (r uploadResult) verified(parent string, file model.FileStreamer) *File {
-	if !r.Finish || r.Fid == "" || r.Parent != parent || r.FileName != file.GetName() ||
+	if r.FileName != file.GetName() {
+		return nil
+	}
+	return r.verifiedFile(parent, file)
+}
+
+func (r uploadResult) verifiedFile(parent string, file model.FileStreamer) *File {
+	if !r.Finish || r.Fid == "" || r.Parent != parent ||
 		r.ReportedSize == nil || *r.ReportedSize != file.GetSize() ||
 		(r.ReportedFile != nil && !*r.ReportedFile) {
 		return nil

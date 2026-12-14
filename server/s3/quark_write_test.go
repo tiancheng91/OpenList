@@ -35,6 +35,7 @@ import (
 const pendingUploadName = "147224f4-ad98-4054-b9fa-5d77bd2c3db5"
 
 type quarkWriteOrigin struct {
+	largeCollisionPage                   bool
 	detailMisses, detailReads            int
 	delayedPath                          string
 	postUploadReads                      int
@@ -105,7 +106,15 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 					entries = append(entries, map[string]any{"fid": id, "file_name": path.Base(p), "file": true, "size": len(o.content[id])})
 				}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "metadata": map[string]int{"_total": len(entries), "_page": 1}, "data": map[string]any{"list": entries}})
+			total := len(entries)
+			if o.largeCollisionPage {
+				total = 15000
+				for len(entries) < 100 {
+					name := fmt.Sprintf("other-%d", len(entries))
+					entries = append(entries, map[string]any{"fid": name, "file_name": name, "file": true, "size": 1})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "code": 0, "metadata": map[string]int{"_total": total, "_page": 1}, "data": map[string]any{"list": entries}})
 			return w.Result(), nil
 		}
 		if r.URL.Query().Get("pdir_fid") != "0" {
@@ -205,6 +214,10 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 			return nil, err
 		}
+		if q.Name == "reject-uuid" && o.paths["/ente/12345/reject-uuid(1)"] == q.ID {
+			w.WriteHeader(http.StatusConflict)
+			return w.Result(), nil
+		}
 		for p, id := range o.paths {
 			if id == q.ID && !o.renameStillRunning {
 				delete(o.paths, p)
@@ -302,7 +315,9 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		if o.paths[o.uploadPath] != "" {
 			return nil, fmt.Errorf("existing file was not moved before replacement")
 		}
-		if o.uploadName == "duplicate-uuid" {
+		if o.uploadName == "duplicate-uuid" || o.uploadName == "reject-uuid" {
+			o.paths[o.uploadPath] = "hidden-original"
+			o.content["hidden-original"] = []byte("old")
 			o.uploadName += "(1)"
 			o.uploadPath += "(1)"
 		}
@@ -644,14 +659,29 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		t.Fatalf("expected mkdir using remotely resolved root, lists=%d parent=%q err=%v", origin.rootLists, origin.mkdirParent, err)
 	}
 
-	t.Run("Quark suffix cannot satisfy original key", func(t *testing.T) {
-		uploads := origin.uploadRequests
-		_, err := backend.PutObject(ctx, "photos", "duplicate-uuid", nil, strings.NewReader("data"), 4)
-		if err == nil || !strings.Contains(err.Error(), "different filename") || origin.uploadRequests != uploads+1 {
-			t.Fatalf("unexpected result for suffixed upload: %v, writes=%d", err, origin.uploadRequests-uploads)
+	t.Run("replace missed original using numbered upload FID", func(t *testing.T) {
+		const key = "12345/duplicate-uuid"
+		origin.largeCollisionPage = true
+		defer func() { origin.largeCollisionPage = false }()
+		uploads, lists, deletes := origin.uploadRequests, origin.albumLists, origin.deleteRequests
+		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
+		if err != nil || origin.uploadRequests != uploads+1 || origin.albumLists != lists+1 || origin.deleteRequests != deletes+1 {
+			t.Fatalf("suffix recovery: %v, writes=%d lists=%d deletes=%d", err, origin.uploadRequests-uploads, origin.albumLists-lists, origin.deleteRequests-deletes)
 		}
-		if _, err := backend.HeadObject(ctx, "photos", "duplicate-uuid"); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {
-			t.Fatalf("suffixed file leaked into original key: %v", err)
+		if string(origin.content[origin.paths["/ente/"+key]]) != "data" || origin.paths["/ente/"+key+"(1)"] != "" || origin.content["hidden-original"] != nil {
+			t.Fatal("original key did not resolve exclusively to the new bytes")
+		}
+		head, err := backend.HeadObject(ctx, "photos", key)
+		if err != nil || head.Size != 4 || origin.albumLists != lists+1 {
+			t.Fatalf("HEAD did not use the corrected index: %v %v", head, err)
+		}
+	})
+	t.Run("failed promotion restores old file", func(t *testing.T) {
+		const key = "12345/reject-uuid"
+		deletes := origin.deleteRequests
+		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
+		if err == nil || origin.deleteRequests != deletes || origin.paths["/ente/"+key] != "hidden-original" || string(origin.content["hidden-original"]) != "old" {
+			t.Fatalf("failed promotion lost original: %v", err)
 		}
 	})
 	t.Run("opt-in shard mkdir returns FID", func(t *testing.T) {
