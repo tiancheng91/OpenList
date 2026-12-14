@@ -236,6 +236,12 @@ func WithS3ReadLookup(ctx context.Context) context.Context {
 	return context.WithValue(ctx, s3ReadLookupKey{}, true)
 }
 
+// PendingUploadMetadata identifies an already completed write whose details
+// are not visible yet. Only a lookup of that same ID may publish its metadata.
+type PendingUploadMetadata struct{ ID string }
+
+func (*PendingUploadMetadata) Error() string { return "upload completed; metadata unavailable" }
+
 type uploadPathGetter interface {
 	SupportsExactUploadLookup() bool
 	GetUploadObject(context.Context, string) (model.Obj, error)

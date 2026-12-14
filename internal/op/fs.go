@@ -937,10 +937,22 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	if traceUpload {
 		log.Debugf("S3 upload driver write took %s", time.Since(remoteStart))
 	}
+	var pending *PendingUploadMetadata
+	if traceUpload && errors.As(err, &pending) {
+		err = nil
+	}
 	if err == nil {
 		if traceUpload && newObj == nil {
 			resolved, e := getUploadObject(ctx, storage, dstPath)
-			if e == nil && !resolved.IsDir() && resolved.GetSize() == file.GetSize() && (!renamed || resolved.GetID() != fi.GetID()) {
+			if errs.IsObjectNotFound(e) {
+				select {
+				case <-ctx.Done():
+				case <-time.After(250 * time.Millisecond):
+					resolved, e = getUploadObject(ctx, storage, dstPath)
+				}
+			}
+			if e == nil && !resolved.IsDir() && resolved.GetSize() == file.GetSize() &&
+				(!renamed || resolved.GetID() != fi.GetID()) && (pending == nil || resolved.GetID() == pending.ID) {
 				newObj = model.UnwrapObjName(resolved)
 			} else {
 				log.Debug("upload result unavailable; metadata remains invalidated")

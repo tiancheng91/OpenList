@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -320,29 +321,57 @@ func (d *QuarkOrUC) uploadedObject(ctx context.Context, r uploadResult, parent s
 		log.Debugf("Quark upload needs exact path lookup (finish=%t, has_fid=%t)", r.Finish, r.Fid != "")
 		return nil, nil
 	}
-	log.Debug("Quark upload resolving metadata by completion FID")
+	// The upload is complete. Retry only the metadata read, never the write.
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		f, err := d.uploadDetail(ctx, r.Fid)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || f.Fid != r.Fid {
+			continue
+		}
+		if f.FileName != "" && f.FileName != stream.GetName() {
+			return nil, quarkCacheError("Quark stored the upload under a different filename")
+		}
+		if (f.Parent != "" && f.Parent != parent) ||
+			(f.ReportedSize != nil && *f.ReportedSize != stream.GetSize()) ||
+			(f.ReportedFile != nil && !*f.ReportedFile) {
+			return nil, quarkCacheError("Quark upload finished but its target metadata could not be verified")
+		}
+		f.Finish = true
+		if obj := f.verified(parent, stream); obj != nil && (!needsCategory || f.ReportedCategory != nil) {
+			if d.OnlyListVideoFile && obj.Category != 1 {
+				return nil, nil
+			}
+			return obj, nil
+		}
+	}
+	// Let the indexed S3 path lookup fill the missing metadata. Returning a
+	// write error here would cause clients to submit the completed upload again.
+	return nil, &op.PendingUploadMetadata{ID: r.Fid}
+}
+
+func (d *QuarkOrUC) uploadDetail(ctx context.Context, fid string) (uploadResult, error) {
 	var details struct {
 		Status int
 		Code   *int
 		Data   []uploadResult
 	}
 	_, err := d.requestContext(ctx, "/file/download", http.MethodPost, func(req *resty.Request) {
-		req.SetHeader("User-Agent", d.conf.ua).SetBody(map[string]any{"fids": []string{r.Fid}})
+		req.SetHeader("User-Agent", d.conf.ua).SetBody(map[string]any{"fids": []string{fid}})
 	}, &details)
 	if err != nil {
-		return nil, err
+		return uploadResult{}, err
 	}
 	if !successfulEnvelope(details.Status, details.Code) || len(details.Data) != 1 {
-		return nil, quarkCacheError("Quark returned no unique upload detail record")
+		return uploadResult{}, quarkCacheError("Quark returned no unique upload detail record")
 	}
-	f := details.Data[0]
-	f.Finish = true
-	obj := f.verified(parent, stream)
-	if obj == nil || f.Fid != r.Fid || (needsCategory && f.ReportedCategory == nil) {
-		return nil, quarkCacheError("Quark upload finished but its target metadata could not be verified")
-	}
-	if d.OnlyListVideoFile && obj.Category != 1 {
-		return nil, nil
-	}
-	return obj, nil
+	return details.Data[0], nil
 }

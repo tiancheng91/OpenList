@@ -35,6 +35,9 @@ import (
 const pendingUploadName = "147224f4-ad98-4054-b9fa-5d77bd2c3db5"
 
 type quarkWriteOrigin struct {
+	detailMisses, detailReads            int
+	delayedPath                          string
+	postUploadReads                      int
 	blocking, resume                     chan struct{}
 	coldProbes                           int
 	watchedPath                          string
@@ -119,6 +122,16 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		hits := make([]map[string]any, 0)
 		for _, p := range q.Paths {
+			if p == o.delayedPath && o.paths[p] != "" {
+				o.postUploadReads++
+				if o.postUploadReads == 1 && o.rapidBody != nil {
+					hits = append(hits, map[string]any{"file_path": p, "fid": "stale", "file_name": path.Base(p), "file": true, "size": len(o.rapidBody)})
+				}
+				if o.postUploadReads == 2 {
+					hits = append(hits, map[string]any{"file_path": p, "fid": o.paths[p], "file_name": path.Base(p), "file": true, "size": len(o.content[o.paths[p]])})
+				}
+				continue
+			}
 			if p == o.watchedPath {
 				o.pathLookups++
 			}
@@ -261,6 +274,12 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q.IDs) != 1 || q.IDs[0] != o.paths["/ente/uuid"] {
 			return nil, fmt.Errorf("unexpected download metadata lookup")
 		}
+		o.detailReads++
+		if o.detailMisses > 0 {
+			o.detailMisses--
+			response([]any{})
+			break
+		}
 		response([]any{map[string]any{"fid": q.IDs[0], "pdir_fid": "folder", "file_name": "uuid", "size": len(o.content[q.IDs[0]])}})
 	case "/file/update/hash":
 		if o.rapidBody != nil {
@@ -283,9 +302,13 @@ func (o *quarkWriteOrigin) RoundTrip(r *http.Request) (*http.Response, error) {
 		if o.paths[o.uploadPath] != "" {
 			return nil, fmt.Errorf("existing file was not moved before replacement")
 		}
+		if o.uploadName == "duplicate-uuid" {
+			o.uploadName += "(1)"
+			o.uploadPath += "(1)"
+		}
 		o.paths[o.uploadPath] = id
 		o.content[id] = bytes.Clone(o.pending)
-		if o.uploadName == pendingUploadName {
+		if o.uploadName == pendingUploadName || o.uploadPath == o.delayedPath {
 			response(map[string]any{"finish": true})
 			return w.Result(), nil
 		}
@@ -346,9 +369,11 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			origin.scheme, origin.omitCode = tc.scheme, tc.omitCode
 			body := "encrypted-" + tc.name
 			if tc.name == "identical-retry" {
+				origin.detailMisses = 1
 				origin.rapidBody = bytes.Clone(origin.content[origin.paths["/ente/uuid"]])
 				body = string(origin.rapidBody)
 			}
+			uploads := origin.uploadRequests
 			request, _ := client.PutObjectRequest(&awss3.PutObjectInput{Bucket: aws.String("photos"), Key: aws.String("uuid"), Body: strings.NewReader(body)})
 			signed, headers, err := request.PresignRequest(time.Minute)
 			if err != nil {
@@ -364,6 +389,9 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			handler.ServeHTTP(out, put)
 			if out.Code != http.StatusOK || out.Header().Get("ETag") != fmt.Sprintf(`"%x"`, md5.Sum([]byte(body))) {
 				t.Fatalf("PUT returned HTTP %d, ETag %q: %s", out.Code, out.Header().Get("ETag"), out.Body.String())
+			}
+			if tc.name == "identical-retry" && (origin.detailReads != 2 || origin.uploadRequests != uploads+1) {
+				t.Fatalf("expected one upload and two detail reads, got %d and %d", origin.uploadRequests-uploads, origin.detailReads)
 			}
 			if got := string(origin.content[origin.paths["/ente/uuid"]]); got != body {
 				t.Fatalf("stored %q instead of %q", got, body)
@@ -383,6 +411,34 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			}
 		})
 	}
+	t.Run("completed upload with unavailable FID details", func(t *testing.T) {
+		origin.detailMisses = 2
+		origin.delayedPath = "/ente/uuid"
+		defer func() { origin.delayedPath = ""; origin.postUploadReads = 0 }()
+		uploads, details := origin.uploadRequests, origin.detailReads
+		body := string(origin.rapidBody)
+		_, err := backend.PutObject(ctx, "photos", "uuid", nil, strings.NewReader(body), int64(len(body)))
+		if err != nil || origin.detailReads != details+2 || origin.uploadRequests != uploads+1 {
+			t.Fatalf("completed write failed: %v, detail reads=%d uploads=%d", err, origin.detailReads-details, origin.uploadRequests-uploads)
+		}
+		head, err := backend.HeadObject(ctx, "photos", "uuid")
+		if err != nil || head.Size != int64(len(body)) || origin.postUploadReads != 2 {
+			t.Fatalf("HEAD must recover the current FID after stale path response: %v, %v, reads=%d", head, err, origin.postUploadReads)
+		}
+	})
+	t.Run("delayed path after finish without FID", func(t *testing.T) {
+		origin.rapidBody = nil
+		origin.delayedPath = "/ente/delayed"
+		defer func() { origin.delayedPath = "" }()
+		uploads, lists := origin.uploadRequests, origin.rootLists
+		if _, err := backend.PutObject(ctx, "photos", "delayed", nil, strings.NewReader("data"), 4); err != nil {
+			t.Fatal(err)
+		}
+		head, err := backend.HeadObject(ctx, "photos", "delayed")
+		if err != nil || head.Size != 4 || origin.postUploadReads != 2 || origin.uploadRequests != uploads+1 || origin.rootLists != lists {
+			t.Fatalf("head=%v err=%v path reads=%d uploads=%d lists=%d", head, err, origin.postUploadReads, origin.uploadRequests-uploads, origin.rootLists-lists)
+		}
+	})
 	t.Run("HEAD of confirmed upload while another PUT is in flight", func(t *testing.T) {
 		origin.rapidBody = nil
 		origin.blocking, origin.resume = make(chan struct{}), make(chan struct{})
@@ -588,6 +644,16 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		t.Fatalf("expected mkdir using remotely resolved root, lists=%d parent=%q err=%v", origin.rootLists, origin.mkdirParent, err)
 	}
 
+	t.Run("Quark suffix cannot satisfy original key", func(t *testing.T) {
+		uploads := origin.uploadRequests
+		_, err := backend.PutObject(ctx, "photos", "duplicate-uuid", nil, strings.NewReader("data"), 4)
+		if err == nil || !strings.Contains(err.Error(), "different filename") || origin.uploadRequests != uploads+1 {
+			t.Fatalf("unexpected result for suffixed upload: %v, writes=%d", err, origin.uploadRequests-uploads)
+		}
+		if _, err := backend.HeadObject(ctx, "photos", "duplicate-uuid"); s3ErrorCode(err) != gofakes3.ErrNoSuchKey {
+			t.Fatalf("suffixed file leaked into original key: %v", err)
+		}
+	})
 	t.Run("opt-in shard mkdir returns FID", func(t *testing.T) {
 		origin.rapidBody = nil
 		layout := Bucket{Name: "photos", Path: mount + "/ente", Layout: &UUIDLayout{Write: true}}
