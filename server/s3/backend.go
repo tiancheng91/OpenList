@@ -62,7 +62,10 @@ func (b *s3Backend) ListBuckets(ctx context.Context) ([]gofakes3.BucketInfo, err
 	}
 	var response []gofakes3.BucketInfo
 	for _, b := range buckets {
-		node, _ := fs.Get(ctx, b.Path, &fs.GetArgs{})
+		node, err := fs.Get(objectReadContext(ctx, b.Path), b.Path, &fs.GetArgs{})
+		if err != nil {
+			return nil, mapBackendError(err)
+		}
 		response = append(response, gofakes3.BucketInfo{
 			// Name:         gofakes3.URLEncode(b.Name),
 			Name:         b.Name,

@@ -134,6 +134,13 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	// Optional scheduler state is independent of the versioned index. Older
+	// binaries can still open this database and ignore this table.
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS repair_progress(
+ namespace TEXT, scope TEXT, day TEXT NOT NULL, resume TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(namespace,scope)) WITHOUT ROWID`); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE rebuild_jobs SET state='interrupted', error='process restarted during scan' WHERE state='running'"); err != nil {
 		return err
 	}

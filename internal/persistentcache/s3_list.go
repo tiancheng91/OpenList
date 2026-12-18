@@ -233,3 +233,21 @@ func (s *Store) ResolvePending(ctx context.Context, ns string, row Row, obj mode
 	}
 	return true, tx.Commit()
 }
+
+// BeginRepair claims at most one pass per policy and local calendar date,
+// including when the service restarts during the maintenance window.
+func (s *Store) BeginRepair(ctx context.Context, ns, scope, day string) (string, bool, error) {
+	var resume string
+	err := s.db.QueryRowContext(ctx, `INSERT INTO repair_progress(namespace,scope,day) VALUES(?,?,?)
+ ON CONFLICT(namespace,scope) DO UPDATE SET day=excluded.day WHERE repair_progress.day<>excluded.day
+ RETURNING resume`, ns, scope, day).Scan(&resume)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	return resume, err == nil, err
+}
+
+func (s *Store) EndRepair(ctx context.Context, ns, scope, day, resume string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE repair_progress SET resume=? WHERE namespace=? AND scope=? AND day=?", resume, ns, scope, day)
+	return err
+}

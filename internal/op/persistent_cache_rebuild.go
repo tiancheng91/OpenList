@@ -480,27 +480,21 @@ func PersistentMetadataStorage(mount string) (driver.Driver, error) {
 	return GetStorageByMountPath(mount)
 }
 
-// UTC+8 has no daylight saving changes. Anchor both slots to the wall
-// clock so restarting OpenList never shifts the daily backup time.
-func nextRepairSlot(now time.Time) time.Time {
-	return now.Add(30 * time.Minute).Truncate(time.Hour).Add(30 * time.Minute)
-}
-
-type metadataSchedule struct {
-	nextBackup, nextRepair time.Time
-}
+// Backups can catch up later in the day. Keep remote repair in the
+// low-traffic 06:00 hour, even after a restart.
+type metadataSchedule struct{ nextBackup time.Time }
 
 func (s metadataSchedule) due(now time.Time) (backup, repair bool) {
-	backup = now.In(backupZone).Hour() >= 6 && !now.Before(s.nextBackup)
-	repair = !backup && !now.Before(s.nextRepair)
-	return
+	hour := now.In(backupZone).Hour()
+	backup = hour >= 6 && !now.Before(s.nextBackup)
+	return backup, backup && hour == 6
 }
 
 // RunPersistentMetadataScheduler starts at most one scheduled rebuild per tick.
 func RunPersistentMetadataScheduler(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	schedule := metadataSchedule{nextRepair: nextRepairSlot(time.Now())}
+	var schedule metadataSchedule
 	for {
 		select {
 		case <-ctx.Done():
@@ -515,9 +509,6 @@ func RunPersistentMetadataScheduler(ctx context.Context) {
 			if schedulePersistentMetadata(ctx, now, backup, repair) {
 				if backup {
 					schedule.nextBackup = now.Truncate(time.Hour).Add(time.Hour)
-				}
-				if repair {
-					schedule.nextRepair = nextRepairSlot(now)
 				}
 			}
 		}
@@ -557,15 +548,15 @@ func schedulePersistentMetadata(ctx context.Context, now time.Time, backup, repa
 			if err != nil {
 				return false
 			}
-			if backup {
-				m.runScheduledBackup(ctx, db, policy.Path, backupDate(now))
-			}
 			if repair {
 				if d, ok := storage.(recentBackupDriver); ok && d.SupportsRecentBackup() {
 					timeout, cancel := context.WithTimeout(ctx, 10*time.Minute)
-					m.repairPending(context.WithValue(timeout, scanMetadataKey{}, rate.NewLimiter(rate.Every(time.Second), 1)), db, policy.Path, d)
+					m.repairPending(context.WithValue(timeout, scanMetadataKey{}, rate.NewLimiter(rate.Every(time.Second), 1)), db, policy.Path, d, backupDate(now))
 					cancel()
 				}
+			}
+			if backup {
+				m.runScheduledBackup(ctx, db, policy.Path, backupDate(now))
 			}
 			if !ready || policy.RebuildIntervalSeconds == 0 {
 				continue

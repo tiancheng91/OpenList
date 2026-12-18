@@ -2,7 +2,9 @@ package op
 
 import (
 	"context"
+	"maps"
 	"path"
+	"slices"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -13,8 +15,8 @@ import (
 const recentRepairLimit = 1000
 
 // Repair only journaled names. A recent page cannot establish absence in a
-// large directory. Bound the additional exact-path work per policy and hour.
-func (m *metadataMount) repairPending(ctx context.Context, db *pc.Store, scope string, d recentBackupDriver) {
+// large directory. Bound the additional exact-path work per policy and day.
+func (m *metadataMount) repairPending(ctx context.Context, db *pc.Store, scope string, d recentBackupDriver, day string) {
 	if !m.state.gate.TryRLock() {
 		return
 	}
@@ -24,9 +26,22 @@ func (m *metadataMount) repairPending(ctx context.Context, db *pc.Store, scope s
 		log.WithError(err).Warn("read pending listings")
 		return
 	}
+	if len(pending) == 0 {
+		return
+	}
+	resume, run, err := db.BeginRepair(ctx, m.namespace, scope, day)
+	if err != nil {
+		log.WithError(err).Warn("claim daily listing repair")
+		return
+	}
+	if !run {
+		return
+	}
+	next := ""
 	budget := 64
 	var verified, cleared, failed, total int
-	for dir, names := range pending {
+	for _, dir := range slices.Sorted(maps.Keys(pending)) {
+		names := pending[dir]
 		total += len(names)
 		if ctx.Err() != nil {
 			break
@@ -72,7 +87,19 @@ func (m *metadataMount) repairPending(ctx context.Context, db *pc.Store, scope s
 			}
 			obj := recent[name]
 			if obj == nil && partial {
-				if budget == 0 || waitScanPage(ctx) != nil {
+				// Resume at the first unprobed key, even if earlier keys
+				// were inconclusive. This cursor never affects recent hits.
+				key := dir + "\x00" + name
+				if key < resume {
+					continue
+				}
+				if budget == 0 {
+					if next == "" {
+						next = key
+					}
+					continue
+				}
+				if waitScanPage(ctx) != nil {
 					continue
 				}
 				budget--
@@ -100,9 +127,10 @@ func (m *metadataMount) repairPending(ctx context.Context, db *pc.Store, scope s
 			}
 		}
 	}
-	if len(pending) > 0 {
-		log.Infof("persistent listing repair: directories=%d verified=%d cleared=%d deferred=%d errors=%d", len(pending), verified, cleared, total-verified-cleared, failed)
+	if err := db.EndRepair(ctx, m.namespace, scope, day, next); err != nil {
+		log.WithError(err).Warn("save listing repair cursor")
 	}
+	log.Infof("persistent listing repair: directories=%d verified=%d cleared=%d deferred=%d errors=%d", len(pending), verified, cleared, total-verified-cleared, failed)
 }
 
 func (m *metadataMount) resolvePending(ctx context.Context, db *pc.Store, scope, p string, epoch uint64, obj model.Obj) (bool, error) {

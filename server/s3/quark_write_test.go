@@ -599,6 +599,11 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		if e != nil || origin.albumLists != 1 {
 			t.Fatalf("publish album: %v, lists=%d", e, origin.albumLists)
 		}
+		origin.watchedPath = "/ente/12345/missing-prefix"
+		origin.pathLookups = 0
+		if _, err := getDirEntries(ctx, mount+origin.watchedPath); err != gofakes3.ErrNoSuchKey || origin.pathLookups != 0 || origin.albumLists != 1 {
+			t.Fatalf("indexed absent prefix reached remote: err=%v lookups=%d lists=%d", err, origin.pathLookups, origin.albumLists)
+		}
 		origin.watchedPath = "/ente/" + second
 		origin.pathLookups = 0
 		put(second, "new")
@@ -648,6 +653,34 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 			t.Fatalf("deleted key triggered remote lookup: exact=%d lists=%d", origin.pathLookups, origin.albumLists)
 		}
 
+		t.Run("replace missed original using numbered upload FID", func(t *testing.T) {
+			const key = "12345/duplicate-uuid"
+			origin.collisionRank = 200
+			defer func() { origin.collisionRank = 0 }()
+			uploads, lists, deletes := origin.uploadRequests, origin.albumLists, origin.deleteRequests
+			_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
+			if err != nil || origin.uploadRequests != uploads+1 || origin.albumLists != lists+1 || origin.deleteRequests != deletes+1 {
+				t.Fatalf("suffix recovery: %v, writes=%d lists=%d deletes=%d", err, origin.uploadRequests-uploads, origin.albumLists-lists, origin.deleteRequests-deletes)
+			}
+			if string(origin.content[origin.paths["/ente/"+key]]) != "data" || origin.paths["/ente/"+key+"(1)"] != "" || origin.content["hidden-original"] != nil {
+				t.Fatal("original key did not resolve exclusively to the new bytes")
+			}
+			listed, e := op.List(ctx, d, "/ente/12345", listArgs)
+			matches := 0
+			for _, entry := range listed {
+				if entry.GetName() == path.Base(key) && entry.GetID() == origin.paths["/ente/"+key] {
+					matches++
+				}
+			}
+			if e != nil || matches != 1 || origin.albumLists != lists+1 {
+				t.Fatalf("numbered overwrite not listed exactly once from index: matches=%d err=%v", matches, e)
+			}
+			head, err := backend.HeadObject(ctx, "photos", key)
+			if err != nil || head.Size != 4 || origin.albumLists != lists+1 {
+				t.Fatalf("HEAD did not use the corrected index: %v %v", head, err)
+			}
+		})
+
 		put(pendingKey, "recreated")
 		if origin.pathLookups == 0 {
 			t.Fatal("recreation skipped exact lookup after accepted async delete")
@@ -667,23 +700,6 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		t.Fatalf("expected mkdir using remotely resolved root, lists=%d parent=%q err=%v", origin.rootLists, origin.mkdirParent, err)
 	}
 
-	t.Run("replace missed original using numbered upload FID", func(t *testing.T) {
-		const key = "12345/duplicate-uuid"
-		origin.collisionRank = 200
-		defer func() { origin.collisionRank = 0 }()
-		uploads, lists, deletes := origin.uploadRequests, origin.albumLists, origin.deleteRequests
-		_, err := backend.PutObject(ctx, "photos", key, nil, strings.NewReader("data"), 4)
-		if err != nil || origin.uploadRequests != uploads+1 || origin.albumLists != lists+1 || origin.deleteRequests != deletes+1 {
-			t.Fatalf("suffix recovery: %v, writes=%d lists=%d deletes=%d", err, origin.uploadRequests-uploads, origin.albumLists-lists, origin.deleteRequests-deletes)
-		}
-		if string(origin.content[origin.paths["/ente/"+key]]) != "data" || origin.paths["/ente/"+key+"(1)"] != "" || origin.content["hidden-original"] != nil {
-			t.Fatal("original key did not resolve exclusively to the new bytes")
-		}
-		head, err := backend.HeadObject(ctx, "photos", key)
-		if err != nil || head.Size != 4 || origin.albumLists != lists+1 {
-			t.Fatalf("HEAD did not use the corrected index: %v %v", head, err)
-		}
-	})
 	t.Run("failed promotion restores old file", func(t *testing.T) {
 		const key = "12345/reject-uuid"
 		deletes := origin.deleteRequests

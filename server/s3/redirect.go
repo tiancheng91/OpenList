@@ -62,7 +62,7 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil || common.ShouldProxy(storage, path.Base(reqPath)) {
 		return "", false
 	}
-	ctx = op.S3ObjectContext(ctx, path.Dir(reqPath), path.Base(reqPath))
+	ctx = objectReadContext(ctx, reqPath)
 	link, file, err := fs.Link(ctx, reqPath, model.LinkArgs{
 		IP:       utils.ClientIP(r),
 		Header:   r.Header,

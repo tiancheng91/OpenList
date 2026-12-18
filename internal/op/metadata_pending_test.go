@@ -3,6 +3,7 @@ package op
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -47,21 +48,21 @@ func setupRepair(t *testing.T, n int, targets ...string) (*repairFixture, *metad
 	return d, m, db
 }
 
-func TestHourlyPendingWindow(t *testing.T) {
+func TestDailyPendingWindow(t *testing.T) {
 	ctx := t.Context()
 	d, m, db := setupRepair(t, 23000, "/object-00001", "/object-00999", "/object-22000", "/missing")
 	if _, _, err := indexedDirectoryList(ctx, d, "/", model.ListArgs{Refresh: true}); err == nil {
 		t.Fatal("pending listing should not be published")
 	}
 	d.failAt.Store(500)
-	m.repairPending(ctx, db, "/", d)
+	m.repairPending(ctx, db, "/", d, "2026-12-01")
 	if pending, err := db.PendingListings(ctx, m.namespace, "/"); err != nil || len(pending["/"]) != 4 {
 		t.Fatalf("failed scan published changes %v %v", pending, err)
 	}
 	d.failAt.Store(0)
 	d.pages.Store(0)
 	d.failLookup = true
-	m.repairPending(ctx, db, "/", d)
+	m.repairPending(ctx, db, "/", d, "2026-12-02")
 	if pending, err := db.PendingListings(ctx, m.namespace, "/"); err != nil || len(pending["/"]) != 2 {
 		t.Fatalf("inconclusive exact lookup %v %v", pending, err)
 	}
@@ -69,7 +70,7 @@ func TestHourlyPendingWindow(t *testing.T) {
 		t.Fatalf("100-entry fixture pages %d full %d", d.pages.Load(), d.fullCalls.Load())
 	}
 	d.failLookup = false
-	m.repairPending(ctx, db, "/", d)
+	m.repairPending(ctx, db, "/", d, "2026-12-03")
 	if pending, err := db.PendingListings(ctx, m.namespace, "/"); err != nil || len(pending) != 0 {
 		t.Fatalf("still pending %v %v", pending, err)
 	}
@@ -87,13 +88,13 @@ func TestHourlyPendingWindow(t *testing.T) {
 	if row, err := db.Get(ctx, m.namespace, "/object-22000"); err != nil || row.Version != 1 {
 		t.Fatal("historical object lost", err)
 	}
-	m.repairPending(ctx, db, "/", d)
+	m.repairPending(ctx, db, "/", d, "2026-12-04")
 	if d.pages.Load() != 20 || d.fullCalls.Load() != 0 {
 		t.Fatal("unexpected scan without pending")
 	}
 }
 
-func TestHourlyPendingConcurrentChange(t *testing.T) {
+func TestDailyPendingConcurrentChange(t *testing.T) {
 	ctx := t.Context()
 	d, m, db := setupRepair(t, 1, "/object-00000")
 	epoch, _ := m.readEpoch("/", true)
@@ -119,7 +120,7 @@ func TestHourlyPendingConcurrentChange(t *testing.T) {
 	}
 }
 
-func TestHourlyRepairWithoutBackup(t *testing.T) {
+func TestDailyRepairWithoutBackup(t *testing.T) {
 	d, m, db := setupRepair(t, 1, "/missing")
 	d.Status = WORK
 	storagesMap.Store(d.MountPath, d)
@@ -130,7 +131,7 @@ func TestHourlyRepairWithoutBackup(t *testing.T) {
 	}
 	schedulePersistentMetadata(t.Context(), time.Now(), false, true)
 	if missing, err := db.MissingUploadTarget(t.Context(), m.namespace, "/", "/missing"); err != nil || !missing || d.pages.Load() != 1 || d.probes != 0 {
-		t.Fatal("hourly check did not resolve absence", err)
+		t.Fatal("daily check did not resolve absence", err)
 	}
 }
 
@@ -181,7 +182,7 @@ func TestHourlyBackupAfterStartupNetworkFailure(t *testing.T) {
 func TestMetadataSchedule(t *testing.T) {
 	// 05:48 in UTC+8
 	start := time.Date(2026, 12, 12, 21, 48, 0, 0, time.UTC)
-	s := metadataSchedule{nextRepair: nextRepairSlot(start)}
+	var s metadataSchedule
 	check := func(after time.Duration, wantBackup, wantRepair bool) {
 		t.Helper()
 		b, r := s.due(start.Add(after))
@@ -190,16 +191,16 @@ func TestMetadataSchedule(t *testing.T) {
 		}
 	}
 	check(11*time.Minute, false, false)
-	check(12*time.Minute, true, false)
+	check(12*time.Minute, true, true)
 	s.nextBackup = start.Add(72 * time.Minute)
 	check(41*time.Minute, false, false)
-	check(42*time.Minute, false, true)
-	s.nextRepair = nextRepairSlot(start.Add(42 * time.Minute))
+	check(42*time.Minute, false, false)
 	check(72*time.Minute, true, false)
-	check(18*time.Hour+12*time.Minute, false, true)
+	check(18*time.Hour+12*time.Minute, false, false)
+	check(24*time.Hour+12*time.Minute, true, true)
 	// Restart at 08:48, catch up immediately without starting repair.
 	start = start.Add(3 * time.Hour)
-	s = metadataSchedule{nextRepair: nextRepairSlot(start)}
+	s = metadataSchedule{}
 	check(0, true, false)
 }
 
@@ -216,7 +217,7 @@ func TestPendingAbsenceProtectsLocalTree(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m.repairPending(ctx, db, "/", d)
+	m.repairPending(ctx, db, "/", d, "2026-12-05")
 	pending, err := db.PendingListings(ctx, m.namespace, "/")
 	if err != nil || len(pending["/"]) != 5 {
 		t.Fatalf("protected pending changed: %v %v", pending, err)
@@ -233,5 +234,29 @@ func TestPendingAbsenceProtectsLocalTree(t *testing.T) {
 		if _, ok, e := db.ReadListing(ctx, m.namespace, "/", dir, nil); e != nil || !ok {
 			t.Fatalf("lost directory %s %v", dir, e)
 		}
+	}
+}
+
+func TestDailyRepairResumesAfterUnresolvedKeys(t *testing.T) {
+	names := []string{}
+	for i := 0; i < 64; i++ {
+		names = append(names, fmt.Sprintf("/a-%02d", i))
+	}
+	names = append(names, "/object-01200")
+	d, m, db := setupRepair(t, 1300, names...)
+	for _, n := range names[:64] {
+		if err := db.Put(t.Context(), m.namespace, pc.Row{Path: n, Scope: "/", Version: 1, Data: []byte("protected")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		m.repairPending(t.Context(), db, "/", d, "2026-12-18")
+	}
+	if d.probes != 64 || d.pages.Load() != 10 {
+		t.Fatalf("repeated daily scan or incorrect budget: %d %d", d.probes, d.pages.Load())
+	}
+	m.repairPending(t.Context(), db, "/", d, "2026-12-19")
+	if _, err := db.Get(t.Context(), m.namespace, "/object-01200"); err != nil || d.probes != 65 {
+		t.Fatalf("did not resume at key 65: %d %v", d.probes, err)
 	}
 }

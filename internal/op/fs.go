@@ -594,11 +594,11 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 	if err != nil {
 		return errors.WithMessage(err, "failed to get src object")
 	}
-	return renameKnown(ctx, storage, srcPath, dstName, srcRawObj)
+	return renameKnown(ctx, storage, srcPath, dstName, srcRawObj, false)
 }
 
 // renameKnown uses the already resolved FID while the caller holds the write lock.
-func renameKnown(ctx context.Context, storage driver.Driver, srcPath, dstName string, srcRawObj model.Obj) error {
+func renameKnown(ctx context.Context, storage driver.Driver, srcPath, dstName string, srcRawObj model.Obj, keepSourcePending bool) error {
 	var err error
 	if model.ObjHasMask(srcRawObj, model.NoRename) {
 		return errors.WithStack(errs.PermissionDenied)
@@ -621,7 +621,9 @@ func renameKnown(ctx context.Context, storage driver.Driver, srcPath, dstName st
 		return errs.NotImplement
 	}
 	if err == nil {
-		if newObj != nil {
+		// A numbered upload will immediately take the original name. Keep its
+		// pending member until promotion or rollback publishes the final FID.
+		if newObj != nil && !keepSourcePending {
 			confirmListRemoval(ctx, storage, srcPath)
 		}
 		cacheWriteResult(ctx, storage, stdpath.Join(stdpath.Dir(srcPath), dstName), newObj)
@@ -974,7 +976,7 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 				err = errors.New("another file appeared during upload replacement")
 			} else {
 				fi = conflict.Original
-				err = renameKnown(strict, storage, dstPath, tempName, fi)
+				err = renameKnown(strict, storage, dstPath, tempName, fi, true)
 				renamed = err == nil
 			}
 		}

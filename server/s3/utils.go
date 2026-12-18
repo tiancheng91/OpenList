@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"path"
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -58,9 +59,15 @@ func getBucketByName(name string) (Bucket, error) {
 	return Bucket{}, gofakes3.BucketNotFound(name)
 }
 
+// Keep exact lookup scoped to the point read. Passing the same context
+// into fs.List would disable the directory listing itself.
+func objectReadContext(ctx context.Context, fp string) context.Context {
+	return op.S3ObjectContext(op.WithS3ReadLookup(ctx), path.Dir(fp), path.Base(fp))
+}
+
 func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
 	meta, _ := op.GetNearestMeta(path)
-	fi, err := fs.Get(context.WithValue(ctx, conf.MetaKey, meta), path, &fs.GetArgs{})
+	fi, err := fs.Get(objectReadContext(context.WithValue(ctx, conf.MetaKey, meta), path), path, &fs.GetArgs{})
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
