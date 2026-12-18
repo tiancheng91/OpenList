@@ -353,8 +353,9 @@ func TestPersistentMetadataWritesAndDriverFallback(t *testing.T) {
 		t.Fatal("upload without result wrote a record")
 	}
 	d.fail.Store(true)
-	if _, err := List(ctx, d, "/", model.ListArgs{}); !errors.Is(err, fixtureListFailure) {
-		t.Fatalf("incomplete list returned %v", err)
+	before := d.pages.Load()
+	if visible, err := List(ctx, d, "/", model.ListArgs{}); err != nil || len(visible) != 2 || d.pages.Load() != before {
+		t.Fatalf("pending list returned %d items, pages=%d err=%v", len(visible), d.pages.Load()-before, err)
 	}
 	d.fail.Store(false)
 	if obj, err := Get(ctx, d, "/unverified"); err != nil || obj.GetID() != "new-fid" {

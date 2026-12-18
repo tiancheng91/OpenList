@@ -51,29 +51,29 @@ func indexedDirectoryList(ctx context.Context, storage driver.Driver, dir string
 	if !eligible {
 		return nil, false, nil
 	}
-	db, openErr := metadataStore()
+	db, err := metadataStore()
+	if err != nil {
+		return nil, true, err
+	}
 	epoch, stable := m.readEpoch(dir, true)
-	if openErr == nil && stable {
-		objs, complete, err := db.ReadListing(ctx, m.namespace, p.Path, dir, func(version int, data []byte) (model.Obj, error) {
-			o, err := m.codec.DecodePersistentObject(version, data)
-			if err != nil || o == nil {
-				return nil, err
-			}
-			return wrapObjName(storage, o), nil
-		})
-		if err == nil && complete {
-			return objs, true, nil
+	// A single SQLite statement reads the last committed membership snapshot.
+	// Concurrent writes only prevent publishing a cold remote scan.
+	objs, published, err := db.ReadListing(ctx, m.namespace, p.Path, dir, func(version int, data []byte) (model.Obj, error) {
+		o, err := m.codec.DecodePersistentObject(version, data)
+		if err != nil || o == nil {
+			return nil, err
 		}
-		if err != nil && ctx.Err() != nil {
-			return nil, true, ctx.Err()
-		}
+		return wrapObjName(storage, o), nil
+	})
+	if err != nil || published {
+		return objs, true, err
 	}
 	if args.Refresh {
 		return nil, true, errors.New("directory index is unavailable for refresh; rebuild it in persistent cache settings")
 	}
 	key := fmt.Sprintf("%s:%d:%t:%t:%s", m.namespace, epoch, stable, args.SkipHook, dir)
 	files, err, _ := indexedListFlights.Do(key, func() ([]model.Obj, error) {
-		return m.fillListing(ctx, db, dir, p, args, epoch, stable && openErr == nil)
+		return m.fillListing(ctx, db, dir, p, args, epoch, stable)
 	})
 	// Each caller applies its own presentation order.
 	return slices.Clone(files), true, err

@@ -3,6 +3,7 @@ package persistentcache
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path"
 	"strings"
 
@@ -82,16 +83,20 @@ func (s *Store) writeListing(ctx context.Context, ns, scope, dir string, objects
 	return tx.Commit()
 }
 
+var errInconsistentListing = errors.New("inconsistent directory index; rebuild it in persistent cache settings")
+
+// ReadListing returns confirmed members and whether this directory has a
+// published baseline. Pending names stay in SQLite for exact lookups and repair.
 func (s *Store) ReadListing(ctx context.Context, ns, scope, dir string, decode func(int, []byte) (model.Obj, error)) ([]model.Obj, bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT m.name,m.kind,m.size,m.mask,o.version,o.data
         FROM s3_members m LEFT JOIN objects o ON o.namespace=m.namespace AND o.scope=m.scope AND o.path=rtrim(m.dir,'/')||'/'||m.name
-        WHERE m.namespace=? AND m.scope=? AND m.dir=? ORDER BY m.position,m.name`, ns, scope, dir)
+        WHERE m.namespace=? AND m.scope=? AND m.dir=? AND m.kind<>-1 ORDER BY m.position,m.name`, ns, scope, dir)
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
 	var result []model.Obj
-	complete := false
+	published := false
 	for rows.Next() {
 		var o model.Object
 		var kind int
@@ -100,23 +105,20 @@ func (s *Store) ReadListing(ctx context.Context, ns, scope, dir string, decode f
 		if err := rows.Scan(&o.Name, &kind, &o.Size, &o.Mask, &version, &data); err != nil {
 			return nil, false, err
 		}
-		if kind < 0 {
-			return nil, false, nil
-		}
 		if o.Name == "" {
-			complete = true
+			published = true
 			continue
 		}
-		if !version.Valid {
-			return nil, false, nil
+		if !version.Valid || (kind != 0 && kind != 1) {
+			return nil, false, errInconsistentListing
 		}
 		obj, err := decode(int(version.Int64), data)
 		if err != nil || obj == nil || obj.GetName() != o.Name || obj.IsDir() != (kind == 1) || obj.GetSize() != o.Size || model.GetObjMask(obj) != o.Mask {
-			return nil, false, nil
+			return nil, false, errInconsistentListing
 		}
 		result = append(result, obj)
 	}
-	return result, complete, rows.Err()
+	return result, published, rows.Err()
 }
 
 // MissingUploadTarget checks a published directory and one exact name in a

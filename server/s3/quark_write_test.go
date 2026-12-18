@@ -381,7 +381,7 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 	if e := op.ConfigureMetadataBackup(ctx, d, "/ente", true); e != nil {
 		t.Fatal(e)
 	}
-	backend := &s3Backend{meta: new(sync.Map), uploads: new(sync.Map)}
+	backend := &s3Backend{meta: new(sync.Map), uploads: new(sync.Map), listDir: getDirEntries}
 	handler := gofakes3.New(backend, gofakes3.WithV4Auth(map[string]string{"fixture-public": "fixture-secret"}), gofakes3.WithIntegrityCheck(true)).Server()
 	client := awss3.New(session.Must(session.NewSession(&aws.Config{Endpoint: aws.String("http://s3.invalid"), Region: aws.String("us-east-1"), S3ForcePathStyle: aws.Bool(true), Credentials: credentials.NewStaticCredentials("fixture-public", "fixture-secret", "")})))
 	for _, tc := range []struct {
@@ -619,11 +619,29 @@ func TestS3QuarkWritesWithDailyBackup(t *testing.T) {
 		}
 		pendingKey := "12345/" + pendingUploadName
 		put(pendingKey, "pending")
-		// The upload finished without a FID. Until a remote read verifies it,
-		// explicit refresh cannot serve the directory from SQLite.
+		// The upload finished without a FID. LIST omits only this member and
+		// HEAD can still verify it without a negative cache hit.
 		listArgs := model.ListArgs{SkipHook: true, Refresh: true}
-		if _, err := op.List(ctx, d, "/ente/12345", listArgs); err == nil {
-			t.Fatal("pending upload reported as a complete directory")
+		for _, args := range []model.ListArgs{{SkipHook: true}, listArgs} {
+			visible, e := op.List(ctx, d, "/ente/12345", args)
+			if e != nil || len(visible) != 3 || origin.albumLists != 1 {
+				t.Fatalf("pending LIST: count=%d lists=%d err=%v", len(visible), origin.albumLists, e)
+			}
+			for _, o := range visible {
+				if o.GetName() == pendingUploadName {
+					t.Fatal("LIST exposed pending upload")
+				}
+			}
+		}
+		prefix := &gofakes3.Prefix{Prefix: "12345/", HasPrefix: true, Delimiter: "/", HasDelimiter: true}
+		listed, listErr := backend.ListBucket(ctx, "photos", prefix, gofakes3.ListBucketPage{})
+		if listErr != nil || len(listed.Contents) != 3 || origin.albumLists != 1 {
+			t.Fatalf("pending S3 LIST: result=%+v calls=%d err=%v", listed, origin.albumLists, listErr)
+		}
+		for _, item := range listed.Contents {
+			if item.Key == pendingKey {
+				t.Fatal("pending key leaked into S3 LIST")
+			}
 		}
 		head, e = backend.HeadObject(ctx, "photos", pendingKey)
 		if e != nil || head.Size != 7 {

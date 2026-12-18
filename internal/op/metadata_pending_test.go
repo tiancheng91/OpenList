@@ -51,8 +51,8 @@ func setupRepair(t *testing.T, n int, targets ...string) (*repairFixture, *metad
 func TestDailyPendingWindow(t *testing.T) {
 	ctx := t.Context()
 	d, m, db := setupRepair(t, 23000, "/object-00001", "/object-00999", "/object-22000", "/missing")
-	if _, _, err := indexedDirectoryList(ctx, d, "/", model.ListArgs{Refresh: true}); err == nil {
-		t.Fatal("pending listing should not be published")
+	if visible, handled, err := indexedDirectoryList(ctx, d, "/", model.ListArgs{Refresh: true}); err != nil || !handled || len(visible) != 22997 || d.pages.Load() != 0 {
+		t.Fatalf("pending listing: count=%d handled=%t err=%v", len(visible), handled, err)
 	}
 	d.failAt.Store(500)
 	m.repairPending(ctx, db, "/", d, "2026-12-01")
@@ -258,5 +258,44 @@ func TestDailyRepairResumesAfterUnresolvedKeys(t *testing.T) {
 	m.repairPending(t.Context(), db, "/", d, "2026-12-19")
 	if _, err := db.Get(t.Context(), m.namespace, "/object-01200"); err != nil || d.probes != 65 {
 		t.Fatalf("did not resume at key 65: %d %v", d.probes, err)
+	}
+}
+
+func TestListSnapshotDuringWrite(t *testing.T) {
+	ctx := t.Context()
+	d, m, db := setupRepair(t, 2)
+	d.fail.Store(true)
+	end, err := invalidateForWrite(ctx, d, false, "/object-00000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	check := func(want int) {
+		t.Helper()
+		for _, args := range []model.ListArgs{{}, {WebDirectory: true}, {Refresh: true}} {
+			files, err := List(ctx, d, "/", args)
+			if err != nil || len(files) != want || d.pages.Load() != 0 || d.fullCalls.Load() != 0 {
+				t.Fatalf("LIST during write: %d entries, %d pages, %d full calls, %v", len(files), d.pages.Load(), d.fullCalls.Load(), err)
+			}
+			if files[want-1].GetID() != "fid-1" {
+				t.Fatal("unrelated member changed")
+			}
+		}
+	}
+	check(1)
+	if absent, e := db.MissingUploadTarget(ctx, m.namespace, "/", "/object-00000"); e != nil || absent {
+		t.Fatal("pending became a negative lookup", e)
+	}
+	cacheWriteResult(ctx, d, "/object-00000", d.objects[0])
+	check(2)
+}
+
+func TestListInvalidMemberDoesNotScanRemote(t *testing.T) {
+	d, m, db := setupRepair(t, 1)
+	if err := db.Put(t.Context(), m.namespace, pc.Row{Scope: "/", Path: "/object-00000", Version: 1, Data: []byte("invalid")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := List(t.Context(), d, "/", model.ListArgs{}); err == nil || d.pages.Load() != 0 || d.fullCalls.Load() != 0 {
+		t.Fatalf("invalid listing triggered remote scan or silently lost a member: %v", err)
 	}
 }

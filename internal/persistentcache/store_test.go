@@ -130,18 +130,18 @@ func TestMissingUploadTarget(t *testing.T) {
 	}
 	check("ns", "/", "/dir/a", false)
 	obj := &model.Object{Name: "a", Size: 42}
-	readComplete := func(want bool) {
+	readVisible := func(want int) {
 		t.Helper()
 		objects, complete, err := s.ReadListing(ctx, "ns", "/", "/dir", func(int, []byte) (model.Obj, error) { return obj, nil })
-		if err != nil || complete != want || (want && (len(objects) != 1 || objects[0].GetName() != "a")) {
+		if err != nil || !complete || len(objects) != want || (want == 1 && objects[0].GetName() != "a") {
 			t.Fatalf("listing after invalidation/confirmation: complete=%t, count=%d, err=%v", complete, len(objects), err)
 		}
 	}
-	readComplete(false)
+	readVisible(0)
 	if err := s.PutVerified(ctx, "ns", Row{Path: "/dir/a", Scope: "/", Data: []byte("verified-a")}, obj); err != nil {
 		t.Fatal(err)
 	}
-	readComplete(true)
+	readVisible(1)
 	check("ns", "/", "/dir/a", false)
 	check("ns", "/", "/dir/b", true)
 	if err := s.Put(ctx, "ns", Row{Scope: "/", Path: "/dir/b", Data: []byte("verified")}); err != nil {
