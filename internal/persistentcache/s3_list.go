@@ -85,12 +85,12 @@ func (s *Store) writeListing(ctx context.Context, ns, scope, dir string, objects
 
 var errInconsistentListing = errors.New("inconsistent directory index; rebuild it in persistent cache settings")
 
-// ReadListing returns confirmed members and whether this directory has a
-// published baseline. Pending names stay in SQLite for exact lookups and repair.
+// ReadListing returns locally usable objects and whether the directory has a
+// published baseline. Listing a pending member never confirms the mutation.
 func (s *Store) ReadListing(ctx context.Context, ns, scope, dir string, decode func(int, []byte) (model.Obj, error)) ([]model.Obj, bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT m.name,m.kind,m.size,m.mask,o.version,o.data
         FROM s3_members m LEFT JOIN objects o ON o.namespace=m.namespace AND o.scope=m.scope AND o.path=rtrim(m.dir,'/')||'/'||m.name
-        WHERE m.namespace=? AND m.scope=? AND m.dir=? AND m.kind<>-1 ORDER BY m.position,m.name`, ns, scope, dir)
+        WHERE m.namespace=? AND m.scope=? AND m.dir=? AND (m.kind<>-1 OR o.version>=0) ORDER BY m.position,m.name`, ns, scope, dir)
 	if err != nil {
 		return nil, false, err
 	}
@@ -107,6 +107,15 @@ func (s *Store) ReadListing(ctx context.Context, ns, scope, dir string, decode f
 		}
 		if o.Name == "" {
 			published = true
+			continue
+		}
+		if kind == -1 {
+			// Pending membership has no reliable type, size or mask. Use the
+			// matching object row just as a point read would, never a placeholder.
+			obj, err := decode(int(version.Int64), data)
+			if err == nil && obj != nil && obj.GetName() == o.Name && !model.ObjHasMask(obj, model.Temp) {
+				result = append(result, obj)
+			}
 			continue
 		}
 		if !version.Valid || (kind != 0 && kind != 1) {

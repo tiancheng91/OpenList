@@ -299,3 +299,45 @@ func TestListInvalidMemberDoesNotScanRemote(t *testing.T) {
 		t.Fatalf("invalid listing triggered remote scan or silently lost a member: %v", err)
 	}
 }
+
+func TestListPendingWithLocalMetadata(t *testing.T) {
+	ctx := t.Context()
+	d, m, db := setupRepair(t, 1, "/file-data", "/photo", "/missing", "/broken", "/wrong", "/temp", "/hint")
+	d.fail.Store(true)
+	for _, o := range []model.Object{
+		{Name: "file-data", ID: "dir-fid", IsFolder: true},
+		{Name: "photo", ID: "photo-fid", Size: 123},
+		{Name: "broken", ID: "broken-fid"},
+		{Name: "wrong", ID: "wrong-fid"},
+		{Name: "temp", ID: "temp-fid", Mask: model.Temp},
+		{Name: "hint", ID: "hint-fid"},
+	} {
+		name := o.Name
+		if name == "wrong" {
+			o.Name = "another-name"
+		}
+		version, data, err := d.EncodePersistentObject(&indexedTestObject{Object: o})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "broken" {
+			data = []byte("invalid")
+		}
+		if name == "hint" {
+			version = pc.BackupPathHintVersion
+		}
+		if err := db.Put(ctx, m.namespace, pc.Row{Scope: "/", Path: "/" + name, Version: version, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range []model.ListArgs{{}, {WebDirectory: true}, {Refresh: true}} {
+		files, err := List(ctx, d, "/", args)
+		if err != nil || len(files) != 3 || files[0].GetID() != "fid-0" || files[1].GetID() != "dir-fid" || !files[1].IsDir() || files[2].GetID() != "photo-fid" || files[2].GetSize() != 123 {
+			t.Fatalf("unexpected local listing: %v %v", files, err)
+		}
+	}
+	pending, err := db.PendingListings(ctx, m.namespace, "/")
+	if err != nil || len(pending["/"]) != 7 || d.pages.Load() != 0 || d.fullCalls.Load() != 0 || d.probes != 0 {
+		t.Fatalf("listing changed pending or queried remote: %v %v pages=%d full=%d probes=%d", pending, err, d.pages.Load(), d.fullCalls.Load(), d.probes)
+	}
+}
