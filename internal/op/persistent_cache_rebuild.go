@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -71,6 +72,12 @@ func PersistentMetadataStatus(ctx context.Context, storage driver.Driver, scope 
 	backup, err := db.BackupInfo(ctx, m.namespace, scope)
 	if err != nil {
 		return nil, err
+	}
+	if dates, ok := m.state.backupDates.Load([2]string{m.namespace, scope}); ok {
+		backup.Versions = append(backup.Versions, dates.([]string)...)
+		slices.Sort(backup.Versions)
+		backup.Versions = slices.Compact(backup.Versions)
+		slices.Reverse(backup.Versions)
 	}
 	metadataRebuild.Lock()
 	defer metadataRebuild.Unlock()
@@ -473,11 +480,27 @@ func PersistentMetadataStorage(mount string) (driver.Driver, error) {
 	return GetStorageByMountPath(mount)
 }
 
+// UTC+8 has no daylight saving changes. Anchor both slots to the wall
+// clock so restarting OpenList never shifts the daily backup time.
+func nextRepairSlot(now time.Time) time.Time {
+	return now.Add(30 * time.Minute).Truncate(time.Hour).Add(30 * time.Minute)
+}
+
+type metadataSchedule struct {
+	nextBackup, nextRepair time.Time
+}
+
+func (s metadataSchedule) due(now time.Time) (backup, repair bool) {
+	backup = now.In(backupZone).Hour() >= 6 && !now.Before(s.nextBackup)
+	repair = !backup && !now.Before(s.nextRepair)
+	return
+}
+
 // RunPersistentMetadataScheduler starts at most one scheduled rebuild per tick.
 func RunPersistentMetadataScheduler(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	var nextBackup time.Time
+	schedule := metadataSchedule{nextRepair: nextRepairSlot(time.Now())}
 	for {
 		select {
 		case <-ctx.Done():
@@ -488,15 +511,20 @@ func RunPersistentMetadataScheduler(ctx context.Context) {
 			metadataRebuild.Unlock()
 			return
 		case now := <-ticker.C:
-			checkBackup := !now.Before(nextBackup)
-			if schedulePersistentMetadata(ctx, now, checkBackup) && checkBackup {
-				nextBackup = now.Add(time.Hour)
+			backup, repair := schedule.due(now)
+			if schedulePersistentMetadata(ctx, now, backup, repair) {
+				if backup {
+					schedule.nextBackup = now.Truncate(time.Hour).Add(time.Hour)
+				}
+				if repair {
+					schedule.nextRepair = nextRepairSlot(now)
+				}
 			}
 		}
 	}
 }
 
-func schedulePersistentMetadata(ctx context.Context, now time.Time, checkBackup bool) bool {
+func schedulePersistentMetadata(ctx context.Context, now time.Time, backup, repair bool) bool {
 	metadataRebuild.Lock()
 	busy := metadataRebuild.cancel != nil
 	metadataRebuild.Unlock()
@@ -508,37 +536,38 @@ func schedulePersistentMetadata(ctx context.Context, now time.Time, checkBackup 
 	var earliest int64
 	for _, storage := range GetAllStorages() {
 		m := metadataFor(storage)
-		if m == nil || m.codec == nil || storage.GetStorage().Status != WORK {
+		if m == nil || m.codec == nil || storage.GetStorage().Disabled {
 			continue
 		}
+		ready := storage.GetStorage().Status == WORK
+		if !ready {
+			retry, ok := storage.(interface{ RetryMetadataAfterInitFailure() bool })
+			if (!backup && !repair) || !ok || !retry.RetryMetadataAfterInitFailure() {
+				continue
+			}
+		}
+		if ctx.Err() != nil {
+			return false
+		}
 		for _, policy := range m.policies {
-			if !policy.Metadata || (!checkBackup && policy.RebuildIntervalSeconds == 0) {
+			if !policy.Metadata || (!backup && !repair && policy.RebuildIntervalSeconds == 0) {
 				continue
 			}
 			db, err := metadataStore()
 			if err != nil {
 				return false
 			}
-			if checkBackup {
-				enabled, latest, e := db.BackupSchedule(ctx, m.namespace, policy.Path)
-				if e != nil {
-					log.WithError(e).Warn("read backup schedule")
-				}
-				if enabled && e == nil {
-					day := backupDate(now)
+			if backup {
+				m.runScheduledBackup(ctx, db, policy.Path, backupDate(now))
+			}
+			if repair {
+				if d, ok := storage.(recentBackupDriver); ok && d.SupportsRecentBackup() {
 					timeout, cancel := context.WithTimeout(ctx, 10*time.Minute)
-					message := ""
-					if err := m.dailyBackup(timeout, db, policy.Path, day, latest); err != nil {
-						message = err.Error()
-						log.Warn(message)
-					}
-					if err := db.SetBackupError(ctx, m.namespace, policy.Path, message); err != nil {
-						log.WithError(err).Warn("record backup status")
-					}
+					m.repairPending(context.WithValue(timeout, scanMetadataKey{}, rate.NewLimiter(rate.Every(time.Second), 1)), db, policy.Path, d)
 					cancel()
 				}
 			}
-			if policy.RebuildIntervalSeconds == 0 {
+			if !ready || policy.RebuildIntervalSeconds == 0 {
 				continue
 			}
 			status, err := db.Status(ctx, m.namespace, policy.Path)
@@ -555,4 +584,28 @@ func schedulePersistentMetadata(ctx context.Context, now time.Time, checkBackup 
 		_, _ = StartPersistentMetadataRebuild(candidate, scope, "full")
 	}
 	return true
+}
+
+func (m *metadataMount) runScheduledBackup(ctx context.Context, db *pc.Store, scope, day string) {
+	if dates, ok := m.state.backupDates.Load([2]string{m.namespace, scope}); ok && slices.Contains(dates.([]string), day) {
+		return
+	}
+	enabled, latest, err := db.BackupSchedule(ctx, m.namespace, scope)
+	if err != nil {
+		log.WithError(err).Warn("read backup schedule")
+		return
+	}
+	if !enabled {
+		return
+	}
+	timeout, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	message := ""
+	if err := m.dailyBackup(timeout, db, scope, day, latest); err != nil {
+		message = err.Error()
+		log.Warn(message)
+	}
+	if err := db.SetBackupError(ctx, m.namespace, scope, message); err != nil {
+		log.WithError(err).Warn("record backup status")
+	}
 }

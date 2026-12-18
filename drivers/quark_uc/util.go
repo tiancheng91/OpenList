@@ -181,7 +181,8 @@ func (d *QuarkOrUC) listPageSorted(ctx context.Context, dir model.Obj, cursor st
 	}
 	offset := (page - 1) * size
 	num := len(resp.Data.List)
-	if strict && (resp.Metadata.Total == nil || total < 0 || num > size || (resp.Metadata.Page != 0 && resp.Metadata.Page != page)) {
+	// An omitted or null list is not evidence of an empty directory.
+	if strict && (resp.Data.List == nil || resp.Metadata.Total == nil || total < 0 || num > size || (resp.Metadata.Page != 0 && resp.Metadata.Page != page)) {
 		return nil, "", quarkCacheError(fmt.Sprintf("invalid Quark/UC pagination: requested page %d, reported page %d, total %d, received %d", page, resp.Metadata.Page, total, num))
 	}
 	files := make([]model.Obj, 0, num)

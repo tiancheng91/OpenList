@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -27,9 +28,10 @@ import (
 type QuarkOrUC struct {
 	model.Storage
 	Addition
-	config   driver.Config
-	conf     Conf
-	cookieMu sync.Mutex
+	config             driver.Config
+	conf               Conf
+	cookieMu           sync.Mutex
+	initNetworkFailure bool
 }
 
 func (d *QuarkOrUC) Config() driver.Config {
@@ -42,6 +44,8 @@ func (d *QuarkOrUC) GetAddition() driver.Additional {
 
 func (d *QuarkOrUC) Init(ctx context.Context) error {
 	_, err := d.request("/config", http.MethodGet, nil, nil)
+	var networkError net.Error
+	d.initNetworkFailure = errors.As(err, &networkError)
 	if err == nil {
 		if d.AdditionVersion != 2 {
 			d.AdditionVersion = 2
@@ -52,6 +56,12 @@ func (d *QuarkOrUC) Init(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+// The startup config probe requires network access, but later requests use
+// the configured cookie independently. Never opt in after invalid configuration.
+func (d *QuarkOrUC) RetryMetadataAfterInitFailure() bool {
+	return d.config.Name == "Quark" && d.initNetworkFailure
 }
 
 func (d *QuarkOrUC) Drop(ctx context.Context) error {

@@ -30,6 +30,7 @@ type cacheMount struct {
 	gate            sync.RWMutex
 	writes          pathlock.Set
 	backup          sync.Mutex
+	backupDates     sync.Map // [namespace, scope] -> last remote backup dates
 	mu              sync.Mutex
 	epoch           uint64
 	webListRevision atomic.Uint64

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,8 +92,10 @@ func CreateMetadataBackup(ctx context.Context, storage driver.Driver, scope stri
 	return m.dailyBackup(ctx, db, scope, backupDate(time.Now()), latest)
 }
 
+var backupZone = time.FixedZone("UTC+8", 8*3600)
+
 func backupDate(now time.Time) string {
-	return now.In(time.FixedZone("UTC+8", 8*3600)).Format(time.DateOnly)
+	return now.In(backupZone).Format(time.DateOnly)
 }
 
 func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, day, latest string) (failure error) {
@@ -120,7 +123,11 @@ func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, da
 		return rebuildError("look up backup directory", dir, 0, err)
 	}
 	missingDir := errs.IsObjectNotFound(err)
-	hasBaseline := false
+	var dates []string
+	catalogKey := [2]string{m.namespace, scope}
+	if missingDir {
+		m.state.backupDates.Delete(catalogKey)
+	}
 	if !missingDir {
 		if !parent.IsDir() {
 			return errs.NotFolder
@@ -134,10 +141,13 @@ func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, da
 			if !ok || obj.IsDir() {
 				continue
 			}
-			if date == day {
-				return nil
-			}
-			hasBaseline = true
+			dates = append(dates, date)
+		}
+		// Discovery is for display only. RegisterBackup would authorize local
+		// journal replay against a snapshot possibly created by another instance.
+		m.state.backupDates.Store(catalogKey, dates)
+		if slices.Contains(dates, day) {
+			return nil
 		}
 	}
 	if latest == "" {
@@ -146,7 +156,7 @@ func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, da
 			return rebuildError("read SQLite index status", scope, 0, err)
 		}
 		if status.LastSuccess == 0 {
-			if hasBaseline {
+			if len(dates) > 0 {
 				return errors.New("restore the existing backup before creating a new baseline")
 			}
 			if status.Objects == 0 {
@@ -238,6 +248,7 @@ func (m *metadataMount) dailyBackup(ctx context.Context, db *pc.Store, scope, da
 	if err := db.RegisterBackup(ctx, m.namespace, scope, day); err != nil {
 		return rebuildError("register dated backup in SQLite", scope, 0, err)
 	}
+	m.state.backupDates.Store(catalogKey, append(dates, day))
 	return nil
 }
 

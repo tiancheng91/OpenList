@@ -169,3 +169,67 @@ func (s *Store) ForgetListing(ctx context.Context, ns, dir string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM s3_members WHERE namespace=? AND dir=?", ns, dir)
 	return err
 }
+
+// PendingListings returns only unresolved names, grouped by their direct parent.
+func (s *Store) PendingListings(ctx context.Context, ns, scope string) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT dir,name FROM s3_members WHERE namespace=? AND scope=? AND kind=-1 ORDER BY dir,name", ns, scope)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string][]string{}
+	for rows.Next() {
+		var dir, name string
+		if err := rows.Scan(&dir, &name); err != nil {
+			return nil, err
+		}
+		result[dir] = append(result[dir], name)
+	}
+	return result, rows.Err()
+}
+
+// ResolvePending never replaces a foreground lookup that already resolved the
+// same member. A nil object means absence was confirmed by the driver.
+func (s *Store) ResolvePending(ctx context.Context, ns string, row Row, obj model.Obj) (bool, error) {
+	dir, name := path.Dir(row.Path), path.Base(row.Path)
+	if !Within(row.Scope, row.Path) || row.Path == row.Scope || path.Clean(row.Path) != row.Path || row.Path == "/" {
+		return false, nil
+	}
+	if obj == nil {
+		// Absence may clear only the exact pending marker. Preserve conflicting
+		// local evidence, including an empty directory or a deeper subtree. Use
+		// component ranges, not LIKE (a filename may contain % or _).
+		result, err := s.db.ExecContext(ctx, `DELETE FROM s3_members
+ WHERE namespace=?1 AND scope=?2 AND dir=?3 AND name=?4 AND kind=-1
+ AND NOT EXISTS (SELECT 1 FROM objects WHERE namespace=?1 AND path=?5)
+ AND NOT EXISTS (SELECT 1 FROM objects WHERE namespace=?1 AND path>=?6 AND path<?7)
+ AND NOT EXISTS (SELECT 1 FROM s3_members WHERE namespace=?1 AND dir=?5)
+ AND NOT EXISTS (SELECT 1 FROM s3_members WHERE namespace=?1 AND dir>=?6 AND dir<?7)`,
+			ns, row.Scope, dir, name, row.Path, row.Path+"/", row.Path+"0")
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		return n == 1, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE s3_members SET kind=?,size=?,mtime=?,mask=?
+ WHERE namespace=? AND scope=? AND dir=? AND name=? AND kind=-1`, obj.IsDir(), obj.GetSize(), obj.ModTime().UnixMilli(), model.GetObjMask(obj), ns, row.Scope, dir, name)
+	if err != nil {
+		return false, err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE content_objects SET valid=0 WHERE namespace=? AND path=?", ns, row.Path); err != nil {
+		return false, err
+	}
+	if err = putRows(ctx, tx, ns, []Row{row}); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}

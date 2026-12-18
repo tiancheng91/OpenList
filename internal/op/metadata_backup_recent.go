@@ -119,7 +119,11 @@ func (m *metadataMount) recoverRecentBackup(ctx context.Context, db *pc.Store, s
 			return errors.New("missing or repeated recovery directory FID")
 		}
 		visited[id] = true
-		entries, seen, truncated, err := m.readRecentWindow(ctx, dir, d)
+		entries, seen, truncated, err := m.readRecentWindow(ctx, dir, d, recentBackupLimit, func() {
+			metadataRebuild.Lock()
+			metadataRebuild.job.Pages++
+			metadataRebuild.Unlock()
+		})
 		if err != nil {
 			return err
 		}
@@ -199,7 +203,7 @@ func (m *metadataMount) recoverRecentBackup(ctx context.Context, db *pc.Store, s
 	return nil
 }
 
-func (m *metadataMount) readRecentWindow(ctx context.Context, dir recoveryDir, d recentBackupDriver) ([]model.Obj, map[string]bool, bool, error) {
+func (m *metadataMount) readRecentWindow(ctx context.Context, dir recoveryDir, d recentBackupDriver, limit int, onPage func()) ([]model.Obj, map[string]bool, bool, error) {
 	var entries []model.Obj
 	seen := map[string]bool{}
 	cursors := map[string]bool{}
@@ -211,7 +215,7 @@ func (m *metadataMount) readRecentWindow(ctx context.Context, dir recoveryDir, d
 			return nil, nil, false, rebuildError("list recent recovery window", dir.path, len(cursors)+1, e)
 		}
 		wrapObjsName(m.storage, page)
-		if len(entries)+len(page) > recentBackupLimit {
+		if len(entries)+len(page) > limit {
 			return nil, nil, false, errors.New("invalid recovery page size")
 		}
 		for _, o := range page {
@@ -224,16 +228,16 @@ func (m *metadataMount) readRecentWindow(ctx context.Context, dir recoveryDir, d
 			last = o.ModTime()
 		}
 		entries = append(entries, page...)
-		metadataRebuild.Lock()
-		metadataRebuild.job.Pages++
-		metadataRebuild.Unlock()
+		if onPage != nil {
+			onPage()
+		}
 		if next == "" {
 			break
 		}
 		if next == cursor || cursors[next] || len(page) == 0 {
 			return nil, nil, false, errRepeatedCacheCursor
 		}
-		if len(entries) == recentBackupLimit {
+		if len(entries) == limit {
 			return entries, seen, true, nil
 		}
 		cursors[next] = true

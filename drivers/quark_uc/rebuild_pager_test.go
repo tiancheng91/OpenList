@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -119,6 +120,10 @@ func TestRecentBackupPageRequestsOnlyNewest(t *testing.T) {
 		}
 		calls++
 		w.Header().Set("Content-Type", "application/json")
+		if calls > 1 {
+			_, _ = w.Write([]byte(`{"data":{},"metadata":{"_page":1,"_total":0}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"list":[]},"metadata":{"_page":1,"_total":0}}`))
 	}))
 	defer srv.Close()
@@ -127,5 +132,31 @@ func TestRecentBackupPageRequestsOnlyNewest(t *testing.T) {
 	_, next, err := d.RecentBackupPage(t.Context(), &model.Object{ID: "album"}, "")
 	if !d.SupportsRecentBackup() || err != nil || next != "" || calls != 1 {
 		t.Fatalf("recent page: %q %v calls=%d", next, err, calls)
+	}
+	if _, _, err := d.RecentBackupPage(t.Context(), &model.Object{ID: "album"}, ""); err == nil {
+		t.Fatal("missing list treated as proof of absence")
+	}
+}
+
+type startupFailureTransport struct{}
+
+func (startupFailureTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, &net.DNSError{Err: "no such host", Name: "fixture.invalid"}
+}
+
+func TestHourlyMetadataRetryOnDNSFailure(t *testing.T) {
+	old := base.RestyClient
+	base.RestyClient = resty.New().SetTransport(startupFailureTransport{})
+	t.Cleanup(func() { base.RestyClient = old })
+	d := &QuarkOrUC{config: driver.Config{Name: "Quark"}, conf: Conf{api: "https://fixture.invalid"}}
+	if d.RetryMetadataAfterInitFailure() {
+		t.Fatal("uninitialized driver opted in")
+	}
+	if err := d.Init(t.Context()); err == nil || !d.RetryMetadataAfterInitFailure() {
+		t.Fatalf("DNS failure did not enable retry: %v", err)
+	}
+	d.config.Name = "UC"
+	if d.RetryMetadataAfterInitFailure() {
+		t.Fatal("unexpected retry for UC")
 	}
 }

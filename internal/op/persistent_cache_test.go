@@ -621,7 +621,7 @@ func TestScheduledBackupFailureInAdminStatus(t *testing.T) {
 	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
 	check := func(want string) {
 		t.Helper()
-		schedulePersistentMetadata(ctx, now, true)
+		schedulePersistentMetadata(ctx, now, true, false)
 		status, err := PersistentMetadataStatus(ctx, d, "/")
 		if err != nil {
 			t.Fatal(err)
@@ -639,7 +639,7 @@ func TestScheduledBackupFailureInAdminStatus(t *testing.T) {
 			t.Fatalf("admin status: %q", msg)
 		}
 	}
-	schedulePersistentMetadata(ctx, now, false)
+	schedulePersistentMetadata(ctx, now, false, false)
 	dbBefore, _ := metadataStore()
 	before, err := dbBefore.BackupInfo(ctx, metadataFor(d).namespace, "/")
 	if err != nil || before.LastError != "" {
